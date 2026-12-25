@@ -55,19 +55,12 @@ def eval_code(code, req_id=1):
 # 1. Check if there are any console logs or errors stored or intercepted
 test_js = """
 (async () => {
-    // Let's do a fresh getDeviceAuthCode and inspect everything
+    // Fresh QR auth code + one auth.checkAuthCode poll (no web_auth=1)
     const codeData = await window.vkApp.api.getDeviceAuthCode();
-    const pollResult = await window.vkApp.api.pollDeviceToken(codeData.deviceId);
-    
-    // Also test raw fetch
-    const rawResp = await fetch(`https://oauth.vk.com/code_auth_token?client_id=4171611&device_id=${codeData.deviceId}`);
-    const rawText = await rawResp.text();
-    
+    const pollResult = await window.vkApp.api.pollDeviceToken(codeData.authHash, codeData.qrToken);
     return {
         codeData,
-        pollResult,
-        rawStatus: rawResp.status,
-        rawText
+        pollResult
     };
 })()
 """

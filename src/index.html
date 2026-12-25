@@ -233,19 +233,47 @@
         <div id="qr-canvas-container" style="background: #fff; padding: 14px; border-radius: 16px; display: flex; align-items: center; justify-content: center; box-shadow: 0 8px 24px rgba(0,0,0,0.5);"></div>
         <div class="qr-instructions" style="flex: 1; display: flex; flex-direction: column; gap: 12px;">
           <div class="qr-step" style="font-size: 18px; line-height: 1.4;">
-            <b style="color: #58a6ff;">1.</b> Наведите камеру телефона на QR-код и подтвердите вход (нажмите <b style="color: #3fb950;">«Разрешить»</b>).
+            <b style="color: #58a6ff;">1.</b> Наведите <b>камеру телефона</b> на QR-код или отсканируйте его <b>QR-сканером в приложении VK</b> (Профиль → QR-сканер) и откройте ссылку.
           </div>
           <div class="qr-step" style="font-size: 18px; line-height: 1.4;">
-            <b style="color: #58a6ff;">2.</b> Или откройте в браузере любого устройства:<br>
-            <span style="font-size: 22px; font-weight: 700; color: #fff;">vk.com/activate</span>
+            <b style="color: #58a6ff;">2.</b> Подтвердите вход: нажмите <b style="color: #3fb950;">«Разрешить»</b> в приложении VK или на открывшейся странице в браузере. VK покажет <b>6-значный код подтверждения</b>.
+          </div>
+          <div class="qr-step" style="font-size: 18px; line-height: 1.4;">
+            <b style="color: #58a6ff;">3.</b> Введите этот код на телевизоре в появившемся поле и нажмите <b>«✓»</b>.
+          </div>
+          <div class="qr-step" style="font-size: 14px; line-height: 1.4; color: #8b949e;">
+            Код действует около 3 минут. Когда срок истечёт, приложение само получит новый код.
           </div>
           <div style="margin-top: 4px;">
-            <div style="font-size: 14px; color: #8b949e; margin-bottom: 4px;">Код активации:</div>
+            <div style="font-size: 14px; color: #8b949e; margin-bottom: 4px;">Код сессии:</div>
             <div id="qr-auth-code" style="font-size: 36px; font-weight: 800; letter-spacing: 6px; color: #58a6ff; font-family: monospace; padding: 10px 20px; background: #161b22; border: 1px solid #30363d; border-radius: 12px; display: inline-block;">-------</div>
           </div>
           <div id="qr-status" style="font-size: 16px; color: #3fb950; margin-top: 6px; display: flex; align-items: center; gap: 8px;">
             🟢 Ожидание подтверждения...
           </div>
+        </div>
+      </div>
+      <!-- Shown only when VK requests confirmation: enter the 6-digit code shown on the phone -->
+      <div id="qr-verification" style="display: none; margin-top: 20px; padding: 18px 20px; background: #161b22; border: 1px solid #d29922; border-radius: 14px; gap: 28px; align-items: center; justify-content: space-between;">
+        <div style="flex: 1; min-width: 0;">
+          <div style="font-size: 19px; font-weight: 700; color: #f0883e; margin-bottom: 6px;">🔐 VK запросил подтверждение входа</div>
+          <div style="font-size: 15px; color: #c9d1d9; line-height: 1.4;">На телефоне появился 6-значный код подтверждения (в приложении VK или на странице в браузере). Введите его здесь с помощью пульта и нажмите «✓».</div>
+          <div id="qr-verification-code" style="margin-top: 12px; font-size: 34px; font-weight: 800; letter-spacing: 10px; color: #58a6ff; font-family: monospace; background: #0d1117; border: 1px solid #30363d; border-radius: 10px; padding: 8px 16px 8px 26px; display: inline-block; min-width: 200px; text-align: center;">······</div>
+          <div id="qr-verification-error" style="font-size: 14px; color: #f85149; margin-top: 8px; min-height: 18px;"></div>
+        </div>
+        <div style="display: grid; grid-template-columns: repeat(3, 74px); gap: 8px; flex-shrink: 0;">
+          <button class="player-btn focusable qr-keypad-key" data-digit="1">1</button>
+          <button class="player-btn focusable qr-keypad-key" data-digit="2">2</button>
+          <button class="player-btn focusable qr-keypad-key" data-digit="3">3</button>
+          <button class="player-btn focusable qr-keypad-key" data-digit="4">4</button>
+          <button class="player-btn focusable qr-keypad-key" data-digit="5">5</button>
+          <button class="player-btn focusable qr-keypad-key" data-digit="6">6</button>
+          <button class="player-btn focusable qr-keypad-key" data-digit="7">7</button>
+          <button class="player-btn focusable qr-keypad-key" data-digit="8">8</button>
+          <button class="player-btn focusable qr-keypad-key" data-digit="9">9</button>
+          <button class="player-btn focusable" id="btn-qr-backspace">⌫</button>
+          <button class="player-btn focusable qr-keypad-key" data-digit="0">0</button>
+          <button class="player-btn focusable" id="btn-qr-verify" style="background: var(--accent-color); color: #fff;">✓</button>
         </div>
       </div>
       <div style="margin-top: 24px; border-top: 1px solid #30363d; padding-top: 18px; display: flex; justify-content: flex-end; gap: 14px; width: 100%;">

@@ -9,6 +9,8 @@ class VKVideoApp {
     this.keyboardLang = 'ru';
     this.searchQuery = '';
     this.qrPollTimer = null;
+    this.qrRefreshTimer = null;
+    this.qrSessionId = 0;
     this.activeDeviceAuth = null;
     this.videoMap = {};
     this.currentChannel = null;
@@ -2471,7 +2473,7 @@ class VKVideoApp {
   }
 
   /**
-   * QR-Code Login Modal (Official VK Smart TV Device Flow)
+   * QR-Code Login Modal (VK QR flow, same as the open-source VK Desktop client)
    */
   async openQRModal(forceFresh = false) {
     const modal = document.getElementById('qr-modal');
@@ -2479,29 +2481,75 @@ class VKVideoApp {
     const statusEl = document.getElementById('qr-status');
     const codeEl = document.getElementById('qr-auth-code');
     const refreshBtn = document.getElementById('btn-refresh-qr');
+    const verificationEl = document.getElementById('qr-verification');
+    const verificationCodeEl = document.getElementById('qr-verification-code');
+    const verificationErrorEl = document.getElementById('qr-verification-error');
+    const verifyBtn = document.getElementById('btn-qr-verify');
+    const backspaceBtn = document.getElementById('btn-qr-backspace');
+    const digitBtns = Array.from(document.querySelectorAll('#qr-verification .qr-keypad-key'));
 
     if (!modal) return;
     this._saveModalReturnFocus();
     modal.style.display = 'flex';
 
-    const now = Date.now();
+    const sessionId = ++this.qrSessionId;
+    const nowSec = Math.floor(Date.now() / 1000);
     let codeData = this.activeDeviceAuth;
 
-    // Only fetch new code if forced or older than 3 minutes
-    if (forceFresh || !codeData || (now - codeData.created > 180000)) {
+    // State of the "enter the 6-digit code shown on the phone" step (VK status 5)
+    let verificationShown = false;
+    let verificationCode = '';
+    let verificationSending = false;
+
+    const updateVerificationDisplay = () => {
+      if (verificationCodeEl) {
+        verificationCodeEl.textContent = verificationCode.padEnd(6, '·');
+      }
+    };
+
+    const hideVerification = () => {
+      verificationShown = false;
+      verificationCode = '';
+      verificationSending = false;
+      if (verificationEl) verificationEl.style.display = 'none';
+      if (verificationErrorEl) verificationErrorEl.textContent = '';
+      if (verifyBtn) verifyBtn.disabled = false;
+      updateVerificationDisplay();
+    };
+
+    const showVerification = () => {
+      if (verificationShown) return;
+      verificationShown = true;
+      if (verificationEl) verificationEl.style.display = 'flex';
+      if (statusEl) statusEl.textContent = '🔐 VK запросил подтверждение входа — введите 6-значный код с телефона';
+      const firstKey = document.querySelector('#qr-verification .qr-keypad-key');
+      if (firstKey && modal.style.display === 'flex') this.nav.setFocus(firstKey);
+    };
+
+    hideVerification();
+
+    // Refresh the code if forced, missing, or close to expiry (VK auth codes live ~3 minutes)
+    const expiresAtSec = codeData && codeData.expiresAt ? Number(codeData.expiresAt) : 0;
+    const isExpiring = !expiresAtSec || nowSec >= expiresAtSec - 25 || (Date.now() - (codeData.created || 0) > 150000);
+    if (forceFresh || !codeData || isExpiring) {
       if (codeEl) codeEl.textContent = '-------';
       if (statusEl) statusEl.textContent = 'Получение кода авторизации...';
       if (container) container.innerHTML = '';
       clearInterval(this.qrPollTimer);
+      clearTimeout(this.qrRefreshTimer);
+      this.qrPollTimer = null;
+      this.qrRefreshTimer = null;
 
       try {
         const fresh = await this.api.getDeviceAuthCode();
+        if (sessionId !== this.qrSessionId) return;
         codeData = {
           ...fresh,
           created: Date.now()
         };
         this.activeDeviceAuth = codeData;
       } catch (e) {
+        if (sessionId !== this.qrSessionId) return;
         if (statusEl) statusEl.textContent = 'Ошибка получения кода: ' + e.message;
         if (refreshBtn) {
           refreshBtn.onclick = () => this.openQRModal(true);
@@ -2533,23 +2581,164 @@ class VKVideoApp {
       };
     }
 
-    // Start Polling for user confirmation on mobile or vk.com/activate
-    clearInterval(this.qrPollTimer);
-    this.qrPollTimer = setInterval(async () => {
+    const stopQrTimers = () => {
+      clearInterval(this.qrPollTimer);
+      clearTimeout(this.qrRefreshTimer);
+      this.qrPollTimer = null;
+      this.qrRefreshTimer = null;
+    };
+
+    const submitVerification = async () => {
+      if (verificationSending || sessionId !== this.qrSessionId) return;
+      if (!/^[0-9]{6}$/.test(verificationCode)) {
+        if (verificationErrorEl) verificationErrorEl.textContent = 'Введите все 6 цифр кода';
+        return;
+      }
+      verificationSending = true;
+      if (verifyBtn) verifyBtn.disabled = true;
+      if (verificationErrorEl) verificationErrorEl.textContent = '';
+      if (statusEl) statusEl.textContent = '⏳ Проверка кода подтверждения...';
+      let result = null;
       try {
-        const res = await this.api.pollDeviceToken(codeData.authHash || codeData.deviceId);
+        result = await this.api.validateAuthCode(codeData.authHash, codeData.qrToken || '', verificationCode);
+      } catch (e) {
+        result = { status: 'error' };
+      }
+      if (sessionId !== this.qrSessionId) return;
+      verificationSending = false;
+      if (verifyBtn) verifyBtn.disabled = false;
+
+      if (result && result.status === 'accepted') {
+        // VK accepted the code: keep polling, the very next checkAuthCode returns the token
+        verificationCode = '';
+        updateVerificationDisplay();
+        if (verificationErrorEl) verificationErrorEl.textContent = '';
+        if (statusEl) statusEl.textContent = '✅ Код принят. Завершаем вход...';
+        setTimeout(() => {
+          if (sessionId === this.qrSessionId) pollNow();
+        }, 500);
+      } else if (result && result.status === 'invalid') {
+        verificationCode = '';
+        updateVerificationDisplay();
+        if (verificationErrorEl) verificationErrorEl.textContent = 'Неверный код. Проверьте цифры на телефоне и попробуйте снова.';
+        if (statusEl) statusEl.textContent = '❌ Неверный код подтверждения';
+      } else if (result && result.status === 'expired') {
+        stopQrTimers();
+        this.activeDeviceAuth = null;
+        if (statusEl) statusEl.textContent = 'Код подтверждения устарел. Получаем новый QR-код...';
+        this.openQRModal(true);
+      } else {
+        if (verificationErrorEl) verificationErrorEl.textContent = 'Не удалось проверить код. Попробуйте ещё раз.';
+        if (statusEl) statusEl.textContent = '⚠ Ошибка проверки кода подтверждения';
+      }
+    };
+
+    digitBtns.forEach(btn => {
+      btn.onclick = () => {
+        if (verificationSending || verificationCode.length >= 6) return;
+        const digit = btn.dataset ? btn.dataset.digit : btn.getAttribute('data-digit');
+        if (!digit) return;
+        verificationCode += digit;
+        if (verificationErrorEl) verificationErrorEl.textContent = '';
+        updateVerificationDisplay();
+      };
+    });
+    if (backspaceBtn) {
+      backspaceBtn.onclick = () => {
+        if (verificationSending) return;
+        verificationCode = verificationCode.slice(0, -1);
+        updateVerificationDisplay();
+      };
+    }
+    if (verifyBtn) verifyBtn.onclick = () => submitVerification();
+
+    // Automatically renew the code ~20 seconds before it expires so the QR never stays stale
+    clearTimeout(this.qrRefreshTimer);
+    const renewAtSec = (Number(codeData.expiresAt) || (Math.floor(Date.now() / 1000) + 180)) - 20;
+    const msUntilRenew = Math.max(3000, (renewAtSec - Math.floor(Date.now() / 1000)) * 1000);
+    this.qrRefreshTimer = setTimeout(() => {
+      if (sessionId !== this.qrSessionId) return;
+      if (modal.style.display === 'flex') this.openQRModal(true);
+    }, msUntilRenew);
+
+    const pollNow = async () => {
+      if (sessionId !== this.qrSessionId) return;
+      try {
+        const res = await this.api.pollDeviceToken(codeData.authHash || '', codeData.qrToken || '');
+        if (sessionId !== this.qrSessionId) return;
         if (res && res.status === 'success' && res.token) {
-          clearInterval(this.qrPollTimer);
+          stopQrTimers();
           this.activeDeviceAuth = null;
           await this.completeLoginWithToken(res.token, res.userId);
-        } else if (res && res.status === 'expired') {
-          console.warn('[QR Poll] Code expired on VK server');
-          if (statusEl) statusEl.textContent = '⚠️ Код устарел. Нажмите «Обновить код».';
+        } else if (res && (res.status === 'expired' || res.status === 'declined')) {
+          const wasDeclined = res.status === 'declined';
+          console.warn('[QR Poll] Code ' + (wasDeclined ? 'declined' : 'expired/invalid') + ' on VK server:', res.errorCode || '');
+          stopQrTimers();
+          this.activeDeviceAuth = null;
+          if (modal.style.display === 'flex' && sessionId === this.qrSessionId) {
+            if (statusEl) statusEl.textContent = wasDeclined
+              ? 'Вход отклонён на телефоне. Получаем новый код...'
+              : 'Код истёк. Получаем новый...';
+            this.openQRModal(true);
+          }
+        } else if (res && res.status === 'needs_exchange') {
+          // Rare fallback: VK returned a VK ID super_app_token instead of access_token.
+          stopQrTimers();
+          hideVerification();
+          const superAppToken = res.superAppToken;
+          const fallbackUserId = res.userId || '';
+          if (statusEl) statusEl.textContent = '🔄 VK выдал токен VK ID. Завершаем вход...';
+          try {
+            const exchanged = await this.api.exchangeSuperAppToken(superAppToken);
+            if (sessionId !== this.qrSessionId) return;
+            this.activeDeviceAuth = null;
+            await this.completeLoginWithToken(exchanged.token, exchanged.userId || fallbackUserId);
+          } catch (exchangeErr) {
+            console.warn('[QR Poll] super_app_token exchange failed:', exchangeErr);
+            if (sessionId !== this.qrSessionId) return;
+            this.activeDeviceAuth = null;
+            if (statusEl) statusEl.textContent = 'VK выдал токен, который не удалось преобразовать во вход. Нажмите «🔄 Обновить код» и попробуйте снова.';
+            if (refreshBtn && modal.style.display === 'flex') {
+              refreshBtn.onclick = () => this.openQRModal(true);
+              this.nav.setFocus(refreshBtn);
+            }
+          }
+        } else if (res && res.status === 'unsupported') {
+          stopQrTimers();
+          this.activeDeviceAuth = null;
+          if (statusEl) statusEl.textContent = 'VK не завершил вход. Нажмите «🔄 Обновить код» и попробуйте снова.';
+          if (refreshBtn && modal.style.display === 'flex') {
+            refreshBtn.onclick = () => this.openQRModal(true);
+            this.nav.setFocus(refreshBtn);
+          }
+        } else {
+          if (res && res.verification) showVerification();
+          if (statusEl) {
+            const left = codeData.expiresAt
+              ? Math.max(0, Number(codeData.expiresAt) - Math.floor(Date.now() / 1000))
+              : 0;
+            const timeStr = codeData.expiresAt
+              ? ` (код действует ещё ${Math.floor(left / 60)}:${String(left % 60).padStart(2, '0')})`
+              : '';
+            if (res && res.verification) {
+              statusEl.textContent = `🔐 VK запросил подтверждение — введите 6-значный код с телефона${timeStr}`;
+            } else if (res && res.opened) {
+              statusEl.textContent = `📱 QR-код отсканирован. Нажмите «Разрешить» в приложении VK...${timeStr}`;
+            } else if (res && res.approved) {
+              statusEl.textContent = `Подтверждение получено, завершаем вход...${timeStr}`;
+            } else {
+              statusEl.textContent = `🟢 Ожидание подтверждения...${timeStr}`;
+            }
+          }
         }
       } catch (pollErr) {
         console.warn('[QR Poll] error:', pollErr);
       }
-    }, 2000);
+    };
+
+    // Start polling for user confirmation in the VK app after scanning the QR code (qr.vk.ru/ca)
+    clearInterval(this.qrPollTimer);
+    this.qrPollTimer = setInterval(pollNow, 2000);
 
     const closeBtn = document.getElementById('btn-close-qr');
     if (closeBtn) this.nav.setFocus(closeBtn);
@@ -2560,7 +2749,11 @@ class VKVideoApp {
     if (statusEl) statusEl.textContent = '🔄 Подтверждение получено! Загрузка профиля...';
     this.showToast('Вход подтвержден на телефоне!');
     
+    this.qrSessionId++;
     clearInterval(this.qrPollTimer);
+    clearTimeout(this.qrRefreshTimer);
+    this.qrPollTimer = null;
+    this.qrRefreshTimer = null;
     this.activeDeviceAuth = null;
 
     // 1. Save token immediately to guarantee persistent session

@@ -111,6 +111,9 @@ Description: Ultra-fast 4K AdFree VK Video Client for LG webOS TV (LG C1 OLED)
     print(f"Successfully generated {output_ipk} ({os.path.getsize(output_ipk)} bytes)")
 
 if __name__ == "__main__":
-    src = r"C:\Users\Storer\.gemini\antigravity\scratch\vkvideo-adfree\src"
-    out = r"C:\Users\Storer\.gemini\antigravity\scratch\vkvideo-adfree\build\org.webosbrew.vkvideo.adfree_1.0.0_all.ipk"
+    base_dir = os.path.dirname(os.path.abspath(__file__))
+    src = os.path.join(base_dir, "src")
+    out_dir = os.path.join(base_dir, "build")
+    os.makedirs(out_dir, exist_ok=True)
+    out = os.path.join(out_dir, "org.webosbrew.vkvideo.adfree_1.0.0_all.ipk")
     build_ipk(src, out)

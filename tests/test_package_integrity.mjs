@@ -60,4 +60,36 @@ describe('Package Integrity & webOS Conformance', () => {
         const magic = buffer.toString('binary');
         assert.equal(magic, '!<arch>\n', 'IPK package must have valid AR header (!<arch>\\n)');
     });
+
+    test('4. QR login modal has verification keypad wired to app.js', () => {
+        const html = fs.readFileSync(path.join(srcDir, 'index.html'), 'utf8');
+        const appJs = fs.readFileSync(path.join(srcDir, 'js', 'app.js'), 'utf8');
+        const apiJs = fs.readFileSync(path.join(srcDir, 'js', 'api.js'), 'utf8');
+
+        const ids = [
+            'qr-modal', 'qr-canvas-container', 'qr-auth-code', 'qr-status',
+            'qr-verification', 'qr-verification-code', 'qr-verification-error',
+            'btn-qr-verify', 'btn-qr-backspace', 'btn-refresh-qr', 'btn-close-qr'
+        ];
+        for (const id of ids) {
+            assert.ok(html.includes(`id="${id}"`), `Missing #${id} in index.html`);
+        }
+        const appReferencedIds = [
+            'qr-modal', 'qr-canvas-container', 'qr-auth-code', 'qr-status',
+            'qr-verification', 'qr-verification-code', 'qr-verification-error',
+            'btn-qr-verify', 'btn-qr-backspace', 'btn-refresh-qr', 'btn-close-qr'
+        ];
+        for (const id of appReferencedIds) {
+            assert.ok(appJs.includes(`'${id}'`), `app.js does not reference #${id}`);
+        }
+        for (const digit of '0123456789') {
+            assert.ok(html.includes(`data-digit="${digit}"`), `Missing keypad digit ${digit} in index.html`);
+        }
+        assert.equal((html.match(/data-digit="/g) || []).length, 10, 'QR keypad must contain exactly 10 digit keys');
+        assert.ok(appJs.includes("verificationCode.padEnd(6, '·')"), 'Verification code display is missing');
+        assert.ok(appJs.includes('api.validateAuthCode('), 'app.js must call api.validateAuthCode');
+        assert.ok(appJs.includes("res.verification"), 'app.js must handle VK status 5 (verification)');
+        assert.ok(apiJs.includes("this.qrClientId = '51453752'"), 'QR flow must use the VK Desktop client 51453752');
+        assert.ok(apiJs.includes('async exchangeSuperAppToken('), 'super_app_token fallback exchange is missing');
+    });
 });

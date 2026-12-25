@@ -115,8 +115,10 @@ test('VKApi - Live Broadcast Detection', async () => {
 });
 
 test('VKApi - Empty streams or deleted video throws clean error', async () => {
+  localStorage.clear();
   const api = new VKApi();
   api.callMethod = async () => ({ items: [] });
+  api.getSmartTVAnonymToken = async () => null; // keep this test hermetic (no live guest fallback)
 
   await assert.rejects(async () => {
     await api.getVideoDetails('-999_999');
@@ -1506,4 +1508,391 @@ test('VKApi - getServerWatchHistory upgrades cached Home SmartTV context in para
   const cachedHist = await api.getServerWatchHistory(40);
   assert.equal(cachedHist.length, 2);
   assert.equal(calls.length, 0, 'Repeat getServerWatchHistory should return instantaneously from cache');
+});
+
+// ---------------------------------------------------------------------------
+// QR login flow (VK Desktop client 51453752)
+// ---------------------------------------------------------------------------
+
+function mockJsonResponse(obj, status = 200) {
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    json: async () => obj,
+    text: async () => JSON.stringify(obj)
+  };
+}
+
+async function withMockFetch(handler, fn) {
+  const origFetch = globalThis.fetch;
+  const calls = [];
+  globalThis.fetch = async (url, options = {}) => {
+    const call = {
+      url: String(url),
+      method: options.method || 'GET',
+      body: options.body ? String(options.body) : '',
+      headers: options.headers || {},
+      options
+    };
+    calls.push(call);
+    return handler(call, calls.length);
+  };
+  try {
+    return await fn(calls);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+}
+
+test('QR getDeviceAuthCode uses VK Desktop client and returns QR payload with local TTL', async () => {
+  localStorage.clear();
+  const api = new VKApi();
+  const now = Math.floor(Date.now() / 1000);
+  assert.equal(api.qrClientId, '51453752');
+  assert.equal(api.qrClientSecret, '4UyuCUsdK8pVCNoeQuGi');
+  assert.equal(api.qrClientId, '51453752');
+
+  await withMockFetch((call) => {
+    if (call.url.includes('auth.getAnonymToken')) {
+      const p = new URLSearchParams(call.body);
+      assert.equal(p.get('client_id'), '51453752');
+      assert.equal(p.get('client_secret'), '4UyuCUsdK8pVCNoeQuGi');
+      return mockJsonResponse({ response: { token: 'anon-qr-1', expired_at: now + 86400 } });
+    }
+    if (call.url.includes('auth.getAuthCode')) {
+      const p = new URLSearchParams(call.body);
+      assert.equal(p.get('client_id'), '51453752');
+      assert.equal(p.get('scope'), '1454174');
+      assert.equal(p.get('anonymous_token'), 'anon-qr-1');
+      assert.equal(p.get('device_name'), 'LG webOS TV');
+      assert.equal(p.get('v'), '5.199');
+      assert.equal(p.has('web_auth'), false);
+      return mockJsonResponse({
+        response: {
+          auth_code: 'abc123',
+          auth_hash: 'hash-abc',
+          auth_url: 'https://qr.vk.ru/ca?q=abc123',
+          expires_in: now + 204 // absolute server timestamp, not a TTL
+        }
+      });
+    }
+    throw new Error('Unexpected fetch: ' + call.url);
+  }, async (calls) => {
+    const data = await api.getDeviceAuthCode();
+    assert.equal(calls.length, 2);
+    assert.equal(data.authCode, 'abc123');
+    assert.equal(data.authHash, 'hash-abc');
+    assert.equal(data.qrUrl, 'https://qr.vk.ru/ca?q=abc123');
+    assert.equal(data.qrToken, 'anon-qr-1');
+    assert.equal(data.expiresIn, 180, 'TTL must be a local 180s value, not an absolute timestamp');
+    assert.ok(Math.abs(data.expiresAt - (now + 180)) <= 2);
+  });
+});
+
+test('QR getDeviceAuthCode derives auth_url fallback and surfaces VK errors', async () => {
+  localStorage.clear();
+  localStorage.setItem('vk_qr_anonym_token', 'anon-cached');
+  localStorage.setItem('vk_qr_anonym_expiry', String(Math.floor(Date.now() / 1000) + 3600));
+  const api = new VKApi();
+
+  await withMockFetch((call) => {
+    assert.ok(call.url.includes('auth.getAuthCode'));
+    return mockJsonResponse({ response: { auth_code: 'Z9Y8X7', auth_hash: 'h1', expires_in: 180 } });
+  }, async () => {
+    const data = await api.getDeviceAuthCode();
+    assert.equal(data.qrToken, 'anon-cached');
+    assert.equal(data.qrUrl, 'https://qr.vk.ru/ca?q=Z9Y8X7');
+    assert.equal(data.expiresIn, 180);
+  });
+
+  await withMockFetch(() => mockJsonResponse({ error: { error_code: 5, error_msg: 'User authorization failed' } }), async () => {
+    await assert.rejects(() => api.getDeviceAuthCode(), /User authorization failed/);
+  });
+});
+
+test('QR pollDeviceToken handles statuses 0/1/5/2 without web_auth and returns access_token', async () => {
+  const api = new VKApi();
+  const replies = [
+    { response: { status: 0, expires_in: Math.floor(Date.now() / 1000) + 180 } },
+    { response: { status: 1 } },
+    { response: { status: 5 } },
+    { response: { status: 2, access_token: 'qr_access_token', user_id: 777 } }
+  ];
+
+  await withMockFetch((call) => {
+    if (!call.url.includes('auth.checkAuthCode')) throw new Error('Unexpected fetch: ' + call.url);
+    const p = new URLSearchParams(call.body);
+    assert.equal(p.has('web_auth'), false, 'web_auth=1 must never be sent (it yields super_app_token)');
+    assert.equal(p.get('anonymous_token'), 'anon-qr-token');
+    assert.equal(p.get('auth_hash'), 'hash-xyz');
+    assert.equal(p.get('v'), '5.199');
+    return mockJsonResponse(replies.shift() || { error: { error_code: 1, error_msg: 'unexpected' } });
+  }, async () => {
+    assert.deepEqual(await api.pollDeviceToken('hash-xyz', 'anon-qr-token'), { status: 'pending', opened: false });
+    assert.deepEqual(await api.pollDeviceToken('hash-xyz', 'anon-qr-token'), { status: 'pending', opened: true });
+    assert.deepEqual(await api.pollDeviceToken('hash-xyz', 'anon-qr-token'), { status: 'pending', verification: true });
+    const done = await api.pollDeviceToken('hash-xyz', 'anon-qr-token');
+    assert.equal(done.status, 'success');
+    assert.equal(done.token, 'qr_access_token');
+    assert.equal(done.userId, 777);
+  });
+});
+
+test('QR pollDeviceToken handles declined, expired, invalid code error, super_app_token and partial token', async () => {
+  const api = new VKApi();
+  const replies = [
+    { response: { status: 3 } },
+    { response: { status: 4 } },
+    { error: { error_code: 7, error_msg: 'invalid code' } },
+    { response: { status: 2, super_app_token: 'super-app-tok', user_id: 9 } },
+    { response: { status: 2, is_partial: true } }
+  ];
+
+  await withMockFetch(() => mockJsonResponse(replies.shift()), async () => {
+    assert.deepEqual(await api.pollDeviceToken('h', 'tok'), { status: 'declined' });
+    const expiredStatus = await api.pollDeviceToken('h', 'tok');
+    assert.equal(expiredStatus.status, 'expired');
+    assert.equal(expiredStatus.errorCode, 4);
+    const expiredError = await api.pollDeviceToken('h', 'tok');
+    assert.equal(expiredError.status, 'expired');
+    assert.equal(expiredError.errorCode, 7);
+    const exchange = await api.pollDeviceToken('h', 'tok');
+    assert.equal(exchange.status, 'needs_exchange');
+    assert.equal(exchange.superAppToken, 'super-app-tok');
+    assert.equal(exchange.userId, 9);
+    const partial = await api.pollDeviceToken('h', 'tok');
+    assert.equal(partial.status, 'unsupported');
+  });
+});
+
+test('QR pollDeviceToken status 2 without token retries once and surfaces eventual token', async () => {
+  const api = new VKApi();
+  let n = 0;
+  await withMockFetch((call) => {
+    const p = new URLSearchParams(call.body);
+    assert.equal(p.has('web_auth'), false);
+    n++;
+    if (n === 1) return mockJsonResponse({ response: { status: 2 } });
+    return mockJsonResponse({ response: { status: 2, access_token: 'retried-token', user_id: 5 } });
+  }, async () => {
+    const r = await api.pollDeviceToken('h', 'tok');
+    assert.equal(r.status, 'success');
+    assert.equal(r.token, 'retried-token');
+    assert.equal(n, 2);
+  });
+});
+
+test('QR validateAuthCode maps statuses 0/1/2 and rejects malformed input without network', async () => {
+  const api = new VKApi();
+  const replies = [
+    { response: { status: 0 } },
+    { response: { status: 1 } },
+    { response: { status: 2 } },
+    { error: { error_code: 100, error_msg: 'invalid params' } }
+  ];
+
+  await withMockFetch((call) => {
+    if (!call.url.includes('auth.validateAuthCode')) throw new Error('Unexpected fetch: ' + call.url);
+    const p = new URLSearchParams(call.body);
+    assert.equal(p.get('access_token'), 'anon-qr-token');
+    assert.equal(p.get('auth_hash'), 'hash-xyz');
+    assert.equal(p.get('validation_code'), '123456');
+    assert.equal(p.get('v'), '5.199');
+    assert.equal(p.has('web_auth'), false);
+    assert.equal(p.has('client_id'), false);
+    return mockJsonResponse(replies.shift());
+  }, async (calls) => {
+    assert.deepEqual(await api.validateAuthCode('hash-xyz', 'anon-qr-token', '12345'), { status: 'invalid' });
+    assert.deepEqual(await api.validateAuthCode('hash-xyz', 'anon-qr-token', 'abcdef'), { status: 'invalid' });
+    assert.equal(calls.length, 0, 'Malformed codes must not hit VK');
+    assert.deepEqual(await api.validateAuthCode('hash-xyz', 'anon-qr-token', '123456'), { status: 'accepted' });
+    assert.deepEqual(await api.validateAuthCode('hash-xyz', 'anon-qr-token', '123456'), { status: 'invalid' });
+    assert.deepEqual(await api.validateAuthCode('hash-xyz', 'anon-qr-token', '123456'), { status: 'expired' });
+    const err = await api.validateAuthCode('hash-xyz', 'anon-qr-token', '123456');
+    assert.equal(err.status, 'error');
+    assert.equal(err.errorCode, 100);
+  });
+});
+
+test('QR exchangeSuperAppToken performs connect_code_auth -> callback -> web_token', async () => {
+  const api = new VKApi();
+  await withMockFetch((call) => {
+    if (call.url === 'https://login.vk.com/?act=connect_code_auth') {
+      const p = new URLSearchParams(call.body);
+      assert.equal(p.get('token'), 'super-app-tok');
+      assert.equal(p.get('app_id'), '7913379');
+      assert.match(p.get('uuid'), /^[0-9a-f]{32}$/);
+      assert.equal(call.options.credentials, 'include');
+      return mockJsonResponse({
+        type: 'okay',
+        data: { response_type: 'auth_token', access_token: 'mid-token', next_step_url: 'https://vk.com/callback?act=ok' }
+      });
+    }
+    if (call.url === 'https://vk.com/callback?act=ok') {
+      assert.equal(call.method, 'GET');
+      assert.equal(call.options.credentials, 'include');
+      return mockJsonResponse({ ok: true });
+    }
+    if (call.url === 'https://login.vk.com/?act=web_token') {
+      const p = new URLSearchParams(call.body);
+      assert.equal(p.get('app_id'), '6287487');
+      assert.equal(p.get('access_token'), 'mid-token');
+      assert.equal(p.get('version'), '1');
+      return mockJsonResponse({ type: 'okay', data: { access_token: 'web-access-token', user_id: 42 } });
+    }
+    throw new Error('Unexpected fetch: ' + call.url);
+  }, async (calls) => {
+    const res = await api.exchangeSuperAppToken('super-app-tok');
+    assert.deepEqual(res, { token: 'web-access-token', userId: 42 });
+    assert.equal(calls.length, 3);
+  });
+
+  // A non-VK next_step_url must be rejected before any request is made to it
+  await withMockFetch((call) => {
+    if (call.url.includes('connect_code_auth')) {
+      return mockJsonResponse({
+        type: 'okay',
+        data: { response_type: 'auth_token', access_token: 'mid-token', next_step_url: 'https://evil.example/steal' }
+      });
+    }
+    throw new Error('Must not fetch untrusted URL: ' + call.url);
+  }, async () => {
+    await assert.rejects(() => api.exchangeSuperAppToken('super-app-tok'), /некорректную ссылку/);
+  });
+
+  // VK rejection is reported as an error
+  await withMockFetch(() => mockJsonResponse({ type: 'error', error_code: 'cannot_authorize', error_info: 'Ошибка авторизации' }), async () => {
+    await assert.rejects(() => api.exchangeSuperAppToken('bad-token'), /Ошибка авторизации/);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Playback stream resolution fallbacks (video.get)
+// ---------------------------------------------------------------------------
+
+function videoItem(overrides = {}) {
+  return {
+    id: 456,
+    owner_id: -100,
+    title: 'Тестовое видео',
+    duration: 120,
+    width: 1920,
+    height: 1080,
+    files: null,
+    ...overrides
+  };
+}
+
+test('getVideoDetails: logged-in token without files falls back to direct api.vk.com response with streams', async () => {
+  const api = new VKApi();
+  api.setToken('user-token-1');
+
+  await withMockFetch((call) => {
+    const url = new URL(call.url);
+    const token = url.searchParams.get('access_token');
+    assert.equal(url.pathname.endsWith('/video.get') || url.pathname === '/video.get', true);
+    if (url.hostname === 'proxy.vkvideo.ru' && token === 'user-token-1') {
+      // Proxy answers with metadata but no stream URLs (files=null)
+      return mockJsonResponse({ response: { items: [videoItem({ files: null })] } });
+    }
+    if (url.hostname === 'api.vk.com' && token === 'user-token-1') {
+      return mockJsonResponse({
+        response: {
+          items: [videoItem({
+            files: { hls_fmp4: 'https://cdn.example/hls.m3u8', mp4_1080: 'https://cdn.example/1080.mp4' }
+          })]
+        }
+      });
+    }
+    throw new Error('Unexpected fetch: ' + call.url);
+  }, async (calls) => {
+    const details = await api.getVideoDetails('-100_456');
+    assert.equal(calls.length, 2, 'must try proxy then api.vk.com with the user token');
+    assert.equal(details.streams.hls, 'https://cdn.example/hls.m3u8');
+    assert.equal(details.streams.mp4_1080, 'https://cdn.example/1080.mp4');
+    assert.equal(details.maxQuality, '1080p FHD');
+    assert.equal(details.author, '');
+  });
+});
+
+test('getVideoDetails: files=null from user token falls back to Smart TV guest token via proxy', async () => {
+  localStorage.clear();
+  const api = new VKApi();
+  api.setToken('user-token-2');
+  const now = Math.floor(Date.now() / 1000);
+
+  await withMockFetch((call) => {
+    const url = new URL(call.url);
+    if (url.hostname === 'proxy.vkvideo.ru' && url.pathname.endsWith('/auth.getAnonymToken')) {
+      assert.equal(url.searchParams.get('client_id'), '4171611');
+      return mockJsonResponse({ response: { token: 'guest-tv-token', expired_at: now + 86400 } });
+    }
+    if (url.pathname.endsWith('/video.get')) {
+      const token = url.searchParams.get('access_token');
+      assert.equal(url.searchParams.get('videos'), '-100_456');
+      if (token === 'user-token-2') {
+        // Both proxy and api.vk.com return metadata without files for the user token
+        return mockJsonResponse({ response: { items: [videoItem({ files: null })] } });
+      }
+      if (token === 'guest-tv-token' && url.hostname === 'proxy.vkvideo.ru') {
+        return mockJsonResponse({
+          response: {
+            items: [videoItem({
+              files: { hls: 'https://guest.example/hls.m3u8', dash_webm: 'https://guest.example/dash.mpd' }
+            })]
+          }
+        });
+      }
+    }
+    throw new Error('Unexpected fetch: ' + call.url);
+  }, async (calls) => {
+    const details = await api.getVideoDetails('-100_456');
+    assert.equal(calls.length, 4, 'proxy(user) -> api.vk.com(user) -> getAnonymToken -> proxy(guest)');
+    assert.equal(details.streams.hls, 'https://guest.example/hls.m3u8');
+    assert.equal(details.streams.dash_webm, 'https://guest.example/dash.mpd');
+    assert.equal(details.streams.mp4_1080, null);
+    assert.equal(calls[3].url.includes('access_token=guest-tv-token'), true);
+  });
+});
+
+test('getVideoDetails: user token with playable streams is used as-is without guest fallback', async () => {
+  localStorage.clear();
+  const api = new VKApi();
+  api.setToken('user-token-3');
+
+  await withMockFetch((call) => {
+    const url = new URL(call.url);
+    assert.equal(url.hostname, 'proxy.vkvideo.ru');
+    assert.equal(url.searchParams.get('access_token'), 'user-token-3');
+    return mockJsonResponse({
+      response: { items: [videoItem({ files: { mp4_720: 'https://cdn.example/720.mp4' } })] }
+    });
+  }, async (calls) => {
+    const details = await api.getVideoDetails('video-100_456');
+    assert.equal(calls.length, 1, 'no fallback requests when the user token already returns stream URLs');
+    assert.equal(details.streams.mp4_720, 'https://cdn.example/720.mp4');
+  });
+});
+
+test('getVideoDetails: when all stream sources are unavailable it still returns metadata (player shows unavailable)', async () => {
+  localStorage.clear();
+  const api = new VKApi();
+  api.setToken('user-token-4');
+  const now = Math.floor(Date.now() / 1000);
+
+  await withMockFetch((call) => {
+    const url = new URL(call.url);
+    if (url.pathname.endsWith('/auth.getAnonymToken')) {
+      return mockJsonResponse({ response: { token: 'guest-tv-token', expired_at: now + 86400 } });
+    }
+    if (url.pathname.endsWith('/video.get')) {
+      return mockJsonResponse({ response: { items: [videoItem({ files: null })] } });
+    }
+    throw new Error('Unexpected fetch: ' + call.url);
+  }, async (calls) => {
+    const details = await api.getVideoDetails('-100_456');
+    assert.equal(calls.length, 4);
+    assert.equal(details.title, 'Тестовое видео');
+    assert.equal(Object.values(details.streams).every(v => v === null), true);
+  });
 });

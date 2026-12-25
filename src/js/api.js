@@ -10,6 +10,20 @@ class VKApi {
     this.apiVersion = '5.199';
     // Official VK Video Smart TV application ID
     this.clientId = '512000384397';
+    // Public credentials of the VK Messenger desktop client (51453752). This is the same
+    // client used by the open-source VK Desktop app for QR login: auth.getAnonymToken ->
+    // auth.getAuthCode -> auth.checkAuthCode (without web_auth, so VK returns access_token)
+    // -> auth.validateAuthCode for the 6-digit confirmation code shown on the phone.
+    this.qrClientId = '51453752';
+    this.qrClientSecret = '4UyuCUsdK8pVCNoeQuGi';
+    this.qrApiVersion = '5.199';
+    // friends (2) + photos (4) + audio (8) + video (16) + stories (64) + messages (4096)
+    // + wall (8192) + docs (131072) + groups (262144) + stats (1048576)
+    this.qrScope = 1454174;
+    // VK web client credentials used only as a fallback if VK returns a super_app_token
+    // instead of a regular access_token (see exchangeSuperAppToken).
+    this.qrWebConnectAppId = '7913379';
+    this.qrWebTokenAppId = '6287487';
     // Primary API endpoint specifically designed by VK for Smart TVs (Global SSL + CORS)
     this.apiBase = 'https://proxy.vkvideo.ru/api/method';
     this.apiFallback = 'https://api.vk.com/method';
@@ -225,92 +239,350 @@ class VKApi {
   }
 
   /**
-   * Official VK Video Smart TV Flow (auth.getAuthCode via qr.vk.ru)
+   * Anonymous token for the VK Android client flow used by QR login.
+   * Cached separately from the Smart TV guest token because VK binds auth codes to the client.
    */
-  async getDeviceAuthCode() {
-    const token = await this.getSmartTVAnonymToken();
-    const params = new URLSearchParams({
-      access_token: token || '',
-      scope: 'video,offline,wall,groups',
-      device_name: 'LG webOS TV',
-      auth_code_type: 1,
-      need_qr_code: 1,
-      v: '5.162'
-    });
+  async getQrAnonymToken(forceRefresh = false) {
+    const tokenKey = 'vk_qr_anonym_token';
+    const expiryKey = 'vk_qr_anonym_expiry';
+    if (!forceRefresh) {
+      try {
+        const cached = localStorage.getItem(tokenKey);
+        const expiry = parseInt(localStorage.getItem(expiryKey) || '0', 10);
+        const now = Math.floor(Date.now() / 1000);
+        if (cached && expiry > now + 300) return cached;
+      } catch (e) {}
+    }
 
-    const resp = await fetch('https://api.vk.com/method/auth.getAuthCode', {
+    const params = new URLSearchParams({
+      client_id: this.qrClientId,
+      client_secret: this.qrClientSecret,
+      v: this.qrApiVersion
+    });
+    const resp = await fetch('https://api.vk.com/method/auth.getAnonymToken', {
       method: 'POST',
       headers: {
         'Content-Type': 'application/x-www-form-urlencoded'
       },
       body: params.toString()
     });
-
     if (!resp.ok) {
-      throw new Error(`Ошибка auth.getAuthCode: HTTP ${resp.status}`);
+      throw new Error(`Ошибка auth.getAnonymToken: HTTP ${resp.status}`);
     }
-
     const data = await resp.json();
+    if (data.error) {
+      throw new Error(data.error.error_msg || 'Ошибка получения анонимного токена');
+    }
+    const res = data.response || {};
+    if (!res.token) {
+      throw new Error('VK не вернул анонимный токен');
+    }
+    const expiry = Number(res.expired_at) || (Math.floor(Date.now() / 1000) + 86400);
+    try {
+      localStorage.setItem(tokenKey, res.token);
+      localStorage.setItem(expiryKey, String(expiry));
+    } catch (e) {}
+    return res.token;
+  }
+
+  async _postVkMethod(method, params) {
+    const resp = await fetch(`https://api.vk.com/method/${method}`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded'
+      },
+      body: params.toString()
+    });
+    if (!resp.ok) {
+      const err = new Error(`HTTP ${resp.status}`);
+      err.httpStatus = resp.status;
+      throw err;
+    }
+    return resp.json();
+  }
+
+  /**
+   * VK QR login flow (same as the VK Desktop open-source client).
+   * 1. auth.getAuthCode returns an auth_url like https://qr.vk.ru/ca?q=<code> (~180 s TTL).
+   * 2. The QR code can be scanned with the phone camera or the VK app QR scanner:
+   *    VK opens a confirmation page (in the VK app or a browser).
+   * 3. auth.checkAuthCode status 5 means VK asked for confirmation: the phone shows a
+   *    6-digit code that must be entered on the TV (auth.validateAuthCode).
+   * 4. After confirmation status 2 returns the regular access_token.
+   */
+  async getDeviceAuthCode() {
+    const token = await this.getQrAnonymToken();
+    const params = new URLSearchParams({
+      client_id: this.qrClientId,
+      scope: String(this.qrScope),
+      anonymous_token: token,
+      device_name: 'LG webOS TV',
+      v: this.qrApiVersion
+    });
+
+    const data = await this._postVkMethod('auth.getAuthCode', params);
     if (data.error) {
       throw new Error(data.error.error_msg || 'Ошибка получения кода');
     }
 
-    const res = data.response;
+    const res = data.response || {};
+    if (!res.auth_code || !res.auth_hash) {
+      throw new Error('VK не вернул данные для входа');
+    }
+
+    const nowSec = Math.floor(Date.now() / 1000);
+    // auth.getAuthCode returns expires_in as an absolute server timestamp (not a TTL),
+    // and the TV clock can be off by tens of seconds. The code itself is valid for ~180 seconds
+    // of elapsed time, so use a local TTL and renew with a safety margin before it expires.
+    const rawExpires = Number(res.expires_in);
+    const ttl = (rawExpires > 0 && rawExpires < 3600) ? rawExpires : 180;
     return {
       authCode: res.auth_code,
       authHash: res.auth_hash,
-      qrUrl: res.auth_url || `https://qr.vk.ru/ca?q=${res.auth_code}`,
-      expiresIn: res.expires_in
+      authId: res.auth_id || '',
+      qrUrl: res.auth_url || `https://qr.vk.ru/ca?q=${encodeURIComponent(res.auth_code)}`,
+      expiresAt: nowSec + ttl,
+      expiresIn: ttl,
+      qrToken: token
     };
   }
 
   /**
-   * Poll VK servers for user approval on phone/PC via auth.checkAuthCode
+   * IMPORTANT: never pass web_auth=1 here. With web_auth=1 VK returns a VK ID
+   * super_app_token that requires a separate web exchange; without it the approved
+   * QR login returns a regular access_token for the requesting client.
    */
-  async pollDeviceToken(authHash) {
-    const token = await this.getSmartTVAnonymToken();
+  async _checkAuthCode(authHash, qrToken) {
     const params = new URLSearchParams({
-      access_token: token || '',
+      anonymous_token: qrToken,
       auth_hash: authHash,
-      v: '5.162'
+      v: this.qrApiVersion
     });
+    const data = await this._postVkMethod('auth.checkAuthCode', params);
+    if (data.error) {
+      return { error: data.error };
+    }
+    return { res: data.response || {} };
+  }
 
-    try {
-      const resp = await fetch('https://api.vk.com/method/auth.checkAuthCode', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/x-www-form-urlencoded'
-        },
-        body: params.toString()
-      });
-
-      if (!resp.ok) {
-        return { status: 'error', code: resp.status };
+  /**
+   * Submit the 6-digit confirmation code shown on the phone after scanning the QR.
+   * VK statuses: 0 = accepted, 1 = wrong code, 2 = session expired / not verifiable.
+   * Returns: accepted | invalid | expired | error
+   */
+  async validateAuthCode(authHash, qrToken, validationCode) {
+    const code = String(validationCode == null ? '' : validationCode).trim();
+    if (!/^[0-9]{6}$/.test(code)) return { status: 'invalid' };
+    let token = qrToken;
+    if (!token) {
+      try {
+        token = await this.getQrAnonymToken();
+      } catch (e) {
+        return { status: 'error' };
       }
-
-      const data = await resp.json();
+    }
+    try {
+      const params = new URLSearchParams({
+        access_token: token,
+        auth_hash: authHash,
+        validation_code: code,
+        v: this.qrApiVersion
+      });
+      const data = await this._postVkMethod('auth.validateAuthCode', params);
       if (data.error) {
-        if (data.error.error_code === 100 || data.error.error_code === 17) {
-          return { status: 'expired' };
-        }
+        return {
+          status: 'error',
+          errorCode: Number(data.error.error_code),
+          errorMsg: data.error.error_msg || ''
+        };
+      }
+      const st = Number((data.response || {}).status);
+      if (st === 0) return { status: 'accepted' };
+      if (st === 1) return { status: 'invalid' };
+      if (st === 2) return { status: 'expired' };
+      return { status: 'error' };
+    } catch (e) {
+      return { status: 'error' };
+    }
+  }
+
+  /**
+   * Poll VK servers for user approval in the VK app (auth.checkAuthCode).
+   * VK statuses: 0 = created, 1 = opened/scanned, 2 = approved, 3 = declined,
+   * 4 = expired, 5 = verification requested (6-digit confirmation code from the phone).
+   * Returns: pending (with opened/approved/verification flags) | success |
+   *          declined | expired | needs_exchange | unsupported | error
+   */
+  async pollDeviceToken(authHash, qrToken = '') {
+    let token = qrToken;
+    if (!token) {
+      try {
+        token = await this.getQrAnonymToken();
+      } catch (e) {
         return { status: 'pending' };
       }
+    }
 
-      const res = data.response;
-      if (res && res.access_token) {
+    const toResult = (res) => {
+      if (!res) return null;
+      if (res.is_partial) {
+        return { status: 'unsupported', reason: 'partial' };
+      }
+      if (res.access_token) {
         return {
           status: 'success',
           token: res.access_token,
+          userId: res.user_id || res.userId || '',
           photo: res.photo_200,
           phone: res.phone
         };
       }
+      if (res.super_app_token) {
+        return {
+          status: 'needs_exchange',
+          superAppToken: res.super_app_token,
+          userId: res.user_id || res.userId || ''
+        };
+      }
+      return null;
+    };
 
-      // res.status === 0 means waiting for user confirmation
-      return { status: 'pending' };
+    const isExpiredError = (error) => {
+      const errCode = Number(error && error.error_code);
+      // 7 = invalid code, 17/100 = expired/invalid auth hash
+      return errCode === 7 || errCode === 17 || errCode === 100;
+    };
+
+    try {
+      const first = await this._checkAuthCode(authHash, token);
+      if (first.error) {
+        if (isExpiredError(first.error)) {
+          return { status: 'expired', errorCode: Number(first.error.error_code), errorMsg: first.error.error_msg };
+        }
+        return { status: 'pending' };
+      }
+
+      const direct = toResult(first.res);
+      if (direct) return direct;
+
+      const code = Number(first.res.status);
+      if (code === 4) {
+        return { status: 'expired', errorCode: 4, errorMsg: 'invalid code' };
+      }
+      if (code === 3) {
+        return { status: 'declined' };
+      }
+      if (code === 5) {
+        // The VK app has scanned the QR and shows a confirmation code for this device.
+        return { status: 'pending', verification: true };
+      }
+      if (code === 2) {
+        // Approved, but the token was not returned in this response yet: retry once.
+        const second = await this._checkAuthCode(authHash, token);
+        if (second.res) {
+          const confirmed = toResult(second.res);
+          if (confirmed) return confirmed;
+        } else if (second.error && isExpiredError(second.error)) {
+          return { status: 'expired', errorCode: Number(second.error.error_code), errorMsg: second.error.error_msg };
+        }
+        return { status: 'pending', approved: true };
+      }
+      // status 0 = created, 1 = opened/scanned but not confirmed yet
+      return { status: 'pending', opened: code === 1 };
     } catch (e) {
       return { status: 'pending' };
     }
+  }
+
+  /**
+   * Fallback token exchange for the rare case when VK returns a VK ID
+   * super_app_token instead of access_token. Mirrors the web exchange used by the
+   * open-source VK Desktop and MeridiusNova clients:
+   *   login.vk.com?act=connect_code_auth (app 7913379) -> next_step_url (sets cookies)
+   *   -> login.vk.com?act=web_token (app 6287487) -> regular web access_token.
+   * Cross-origin cookies/redirects may be restricted by the webOS runtime, so failures
+   * are reported to the caller instead of being silently ignored.
+   * Returns { token, userId } or throws Error with a short reason.
+   */
+  async exchangeSuperAppToken(superAppToken) {
+    if (!superAppToken) throw new Error('VK не выдал токен для обмена');
+    let uuid = '';
+    try {
+      if (typeof crypto !== 'undefined' && crypto.getRandomValues) {
+        const bytes = crypto.getRandomValues(new Uint8Array(16));
+        uuid = Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('');
+      }
+    } catch (e) {}
+    if (!uuid) {
+      uuid = Array.from({ length: 32 }, () => Math.floor(Math.random() * 16).toString(16)).join('');
+    }
+
+    const postLogin = async (act, fields) => {
+      const resp = await fetch(`https://login.vk.com/?act=${act}`, {
+        method: 'POST',
+        credentials: 'include',
+        headers: {
+          'Content-Type': 'application/x-www-form-urlencoded',
+          'Accept': 'application/json'
+        },
+        body: new URLSearchParams(fields).toString()
+      });
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      const data = await resp.json();
+      if (!data || data.type !== 'okay' || !data.data) {
+        throw new Error((data && (data.error_info || data.error_code)) || 'VK отклонил обмен токена');
+      }
+      return data.data;
+    };
+
+    const connected = await postLogin('connect_code_auth', {
+      token: superAppToken,
+      uuid: uuid,
+      app_id: this.qrWebConnectAppId,
+      flow_start_state: '',
+      is_external_carousel: '',
+      oauth_version: '',
+      sid: '',
+      oauth_force_hash: '0',
+      is_registration: '0',
+      oauth_response_type: 'silent_token',
+      vkid_oauth_hash: '',
+      is_oauth_migrated_flow: '0',
+      oauth_state: '',
+      to: 'aHR0cHM6Ly92ay5jb20v',
+      version: '1'
+    });
+    if (connected.response_type !== 'auth_token' || !connected.access_token) {
+      throw new Error('VK не выдал промежуточный токен');
+    }
+
+    // The callback URL sets the web-session cookies required by web_token.
+    const next = typeof connected.next_step_url === 'string' ? connected.next_step_url : '';
+    if (next) {
+      let nextUrl = null;
+      try {
+        nextUrl = new URL(next);
+      } catch (e) {}
+      if (!nextUrl || nextUrl.protocol !== 'https:' || !/^(?:[a-z0-9-]+\.)*(?:vk\.com|vk\.ru)$/i.test(nextUrl.hostname)) {
+        throw new Error('VK вернул некорректную ссылку подтверждения');
+      }
+      await fetch(nextUrl.toString(), {
+        method: 'GET',
+        credentials: 'include',
+        redirect: 'follow'
+      });
+    }
+
+    const web = await postLogin('web_token', {
+      version: '1',
+      app_id: this.qrWebTokenAppId,
+      access_token: connected.access_token
+    });
+    if (!web.access_token) throw new Error('VK не выдал токен входа');
+    return {
+      token: web.access_token,
+      userId: web.user_id || ''
+    };
   }
 
   async fetchUserProfile(token, userId = '') {
@@ -406,21 +678,41 @@ class VKApi {
   }
 
   /**
-   * Get Video Streams and Details (Clean and Pure - 100% Ad-Free)
+   * Whether a video.get item contains stream URLs that the player can actually play.
+   * VK may return full metadata with files=null (e.g. for tokens of non-Smart-TV apps or
+   * anonymous tokens), which must not be treated as a playable response.
    */
-  async getVideoDetails(videoId) {
-    // videoId format: owner_id_id (e.g. -22822305_456241859 or 205387401_165548505)
-    const cleanedId = videoId.replace('video', '').trim();
-    const resp = await this.callMethod('video.get', {
-      videos: cleanedId,
-      extended: 1
+  _hasPlayableVideoStreams(item) {
+    if (!item) return false;
+    const files = item.files || {};
+    return Boolean(
+      files.dash_webm_av1 || files.dash_webm || files.hls_fmp4 || files.hls_ondemand ||
+      files.hls || files.hls_live_playback || files.mp4_2160 || files.mp4_1440 ||
+      files.mp4_1080 || files.mp4_720 || files.mp4_480 || files.mp4_360
+    );
+  }
+
+  async _fetchVideoGet(baseUrl, token, videoId) {
+    const queryParams = new URLSearchParams({
+      videos: videoId,
+      extended: '1',
+      v: this.apiVersion,
+      ...(token ? { access_token: token } : {})
     });
-
-    if (!resp || !resp.items || resp.items.length === 0) {
-      throw new Error('Видео не найдено или доступ ограничен');
+    const resp = await this._fetchWithTimeout(`${baseUrl}/video.get?${queryParams.toString()}`, {
+      headers: { 'User-Agent': 'VKVideoSmartTV/1.0 (webOS 6.0; LG C1)' }
+    }, 8000);
+    if (!resp.ok) {
+      throw new Error(`HTTP Error ${resp.status}`);
     }
+    const data = await resp.json();
+    if (data.error) {
+      throw new Error(`VK API Error: ${data.error.error_msg} (code: ${data.error.error_code})`);
+    }
+    return data.response || null;
+  }
 
-    const item = resp.items[0];
+  _formatVideoDetails(item, resp) {
     const files = item.files || {};
 
     // Resolve authentic channel/creator name from extended response (never expose numeric owner_id in UI)
@@ -469,6 +761,74 @@ class VKApi {
       thumbnail: this.getBestThumbnail(item),
       streams: streamSources
     };
+  }
+
+  /**
+   * Get Video Streams and Details (Clean and Pure - 100% Ad-Free)
+   */
+  async getVideoDetails(videoId) {
+    // videoId format: owner_id_id (e.g. -22822305_456241859 or 205387401_165548505)
+    const cleanedId = videoId.replace('video', '').trim();
+    const pickItem = (resp) => (resp && resp.items && resp.items.length > 0) ? resp.items[0] : null;
+    const userToken = this.userToken;
+
+    let resp = null;
+    let item = null;
+    let firstError = null;
+
+    // 1. Existing path: Smart TV proxy / api.vk.com with the current token (user token when logged in)
+    try {
+      resp = await this.callMethod('video.get', { videos: cleanedId, extended: 1 });
+      item = pickItem(resp);
+      if (item && this._hasPlayableVideoStreams(item)) {
+        return this._formatVideoDetails(item, resp);
+      }
+    } catch (e) {
+      firstError = e;
+      console.warn('[VKApi] video.get with current token failed, trying fallbacks:', e && e.message);
+    }
+
+    // 2. Logged-in fallback: the proxy can return metadata without stream URLs for a user
+    //    token, so retry api.vk.com directly with the same token.
+    if (userToken) {
+      try {
+        const direct = await this._fetchVideoGet(this.apiFallback, userToken, cleanedId);
+        const directItem = pickItem(direct);
+        if (directItem && this._hasPlayableVideoStreams(directItem)) {
+          return this._formatVideoDetails(directItem, direct);
+        }
+        if (directItem && !item) {
+          item = directItem;
+          resp = direct;
+        }
+      } catch (e) {
+        console.warn('[VKApi] video.get on api.vk.com with user token failed:', e && e.message);
+      }
+    }
+
+    // 3. Playback fallback: public VK Video streams are issued for the Smart TV guest token
+    //    via proxy.vkvideo.ru even when the logged-in token gets files=null.
+    try {
+      const guestToken = await this.getSmartTVAnonymToken();
+      if (guestToken && guestToken !== userToken) {
+        const guestResp = await this._fetchVideoGet(this.apiBase, guestToken, cleanedId);
+        const guestItem = pickItem(guestResp);
+        if (guestItem && this._hasPlayableVideoStreams(guestItem)) {
+          return this._formatVideoDetails(guestItem, guestResp);
+        }
+        if (guestItem && !item) {
+          item = guestItem;
+          resp = guestResp;
+        }
+      }
+    } catch (e) {
+      console.warn('[VKApi] video.get with Smart TV guest token failed:', e && e.message);
+    }
+
+    if (!item) {
+      throw firstError || new Error('Видео не найдено или доступ ограничен');
+    }
+    return this._formatVideoDetails(item, resp);
   }
 
   /**

@@ -1588,6 +1588,23 @@ body.pointer-active .quick-tag:hover, .quick-tag.focused {
   border: 1px solid rgba(0, 119, 255, 0.45);
 }
 
+.qr-keypad-key,
+#btn-qr-backspace,
+#btn-qr-verify {
+  width: 74px;
+  height: 48px;
+  padding: 0;
+  justify-content: center;
+  border-radius: 10px;
+  font-size: 22px;
+  font-weight: 800;
+  background: #21262d;
+}
+
+#btn-qr-verify {
+  font-size: 22px;
+}
+
 /* Toast Notifications (compact top-center pill in gutter above OSD title) */
 #toast {
   position: absolute;
