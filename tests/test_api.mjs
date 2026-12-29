@@ -1896,3 +1896,98 @@ test('getVideoDetails: when all stream sources are unavailable it still returns 
     assert.equal(Object.values(details.streams).every(v => v === null), true);
   });
 });
+
+// ---------------------------------------------------------------------------
+// SignalSkip segments API (ad/sponsor segments from the SignalSkip extension backend)
+// ---------------------------------------------------------------------------
+
+test('getSignalSkipSegments: requests SignalSkip API with video id and duration and normalizes segments', async () => {
+  localStorage.clear();
+  const api = new VKApi();
+
+  await withMockFetch(() => mockJsonResponse([
+    { end: 574, start: 549, category_id: 4 },
+    { end: 19, start: 0, category_id: 3, source: 'ai', confidence: 'high' },
+    { end: 100, start: 50, category_id: 5, rating: 1 },
+    { end: 50, start: 50, category_id: 4 },      // zero-length -> dropped
+    { end: 40, start: 30, category_id: 'oops' }, // non-numeric category -> dropped
+    { end: 10, start: -5, category_id: 4 },      // negative start -> dropped
+    null
+  ]), async (calls) => {
+    const segs = await api.getSignalSkipSegments('-213802301_456241564', 3424);
+    assert.equal(calls.length, 1);
+    const url = new URL(calls[0].url);
+    assert.equal(url.origin, 'https://vkadskip-api.star-tech.dev');
+    assert.equal(url.pathname, '/video-calculated');
+    assert.equal(url.searchParams.get('video_id'), '-213802301_456241564');
+    assert.equal(url.searchParams.get('duration'), '3424');
+    assert.equal(url.searchParams.get('v'), '3.1.0');
+    assert.equal(calls[0].method, 'GET');
+    assert.equal(calls[0].options.credentials, 'omit');
+    assert.equal(url.searchParams.has('access_token'), false, 'must never send VK tokens');
+    assert.deepEqual(segs, [
+      { category_id: 3, start: 0, end: 19 },
+      { category_id: 5, start: 50, end: 100 },
+      { category_id: 4, start: 549, end: 574 }
+    ]);
+  });
+});
+
+test('getSignalSkipSegments: accepts extension-style "video" prefixed id and omits zero duration', async () => {
+  localStorage.clear();
+  const api = new VKApi();
+
+  await withMockFetch(() => mockJsonResponse([]), async (calls) => {
+    const segs = await api.getSignalSkipSegments('video-125215074_456242596', 0);
+    assert.deepEqual(segs, []);
+    const url = new URL(calls[0].url);
+    assert.equal(url.searchParams.get('video_id'), '-125215074_456242596');
+    assert.equal(url.searchParams.has('duration'), false);
+    assert.equal(url.searchParams.has('access_token'), false);
+  });
+});
+
+test('getSignalSkipSegments: HTTP 204 means no segments and is cached', async () => {
+  localStorage.clear();
+  const api = new VKApi();
+
+  await withMockFetch(() => ({ ok: true, status: 204, json: async () => { throw new Error('no body expected'); }, text: async () => '' }), async (calls) => {
+    const first = await api.getSignalSkipSegments('-100_204', 600);
+    const second = await api.getSignalSkipSegments('-100_204', 600);
+    assert.deepEqual(first, []);
+    assert.deepEqual(second, []);
+    assert.equal(calls.length, 1, '204 result must be cached for the video');
+  });
+});
+
+test('getSignalSkipSegments: network/HTTP errors return empty list without throwing and are not cached', async () => {
+  localStorage.clear();
+  const api = new VKApi();
+
+  await withMockFetch((call, n) => {
+    if (n === 1) return { ok: false, status: 503, json: async () => ({}), text: async () => 'unavailable' };
+    return mockJsonResponse([{ category_id: 4, start: 10, end: 20 }]);
+  }, async (calls) => {
+    const failed = await api.getSignalSkipSegments('-100_503', 300);
+    assert.deepEqual(failed, []);
+    const retried = await api.getSignalSkipSegments('-100_503', 300);
+    assert.deepEqual(retried, [{ category_id: 4, start: 10, end: 20 }]);
+    assert.equal(calls.length, 2, 'failed request must not poison the cache');
+  });
+
+  await withMockFetch(() => Promise.reject(new Error('offline')), async () => {
+    const offline = await api.getSignalSkipSegments('-100_offline', 300);
+    assert.deepEqual(offline, []);
+  });
+});
+
+test('getSignalSkipSegments: invalid video ids are ignored without network calls', async () => {
+  localStorage.clear();
+  const api = new VKApi();
+  await withMockFetch(() => { throw new Error('must not fetch'); }, async (calls) => {
+    assert.deepEqual(await api.getSignalSkipSegments('', 100), []);
+    assert.deepEqual(await api.getSignalSkipSegments('not-a-video', 100), []);
+    assert.deepEqual(await api.getSignalSkipSegments(null, 100), []);
+    assert.equal(calls.length, 0);
+  });
+});

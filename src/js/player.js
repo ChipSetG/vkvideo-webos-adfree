@@ -3,6 +3,17 @@
  * High-performance hardware-accelerated 4K player for webOS 6.x (LG OLED C1)
  */
 
+// SignalSkip segment categories (same ids as the SignalSkip browser extension):
+// 3 = intro, 4 = sponsor, 5 = self-promotion, 6 = credits.
+// Defaults mirror SignalSkip: auto-skip intro/sponsor/self-promotion, never auto-skip credits.
+const SIGNAL_SKIP_AUTO_SKIP_CATEGORIES = new Set([3, 4, 5]);
+const SIGNAL_SKIP_CATEGORY_LABELS = {
+  3: 'заставка',
+  4: 'рекламная вставка',
+  5: 'самореклама',
+  6: 'титры'
+};
+
 class VideoPlayer {
   constructor(app) {
     this.app = app;
@@ -85,6 +96,8 @@ class VideoPlayer {
     this.pendingCloseTimer = null;
     this._lastProgressSaveMs = 0;
     this.sponsorSegments = [];
+    this.signalSkipSegments = [];
+    this._signalSkipFetchToken = 0;
     this.skippedSponsorIds = new Set();
     this._serverHistoryReported = false;
     this._watchSegStart = null;
@@ -632,6 +645,7 @@ class VideoPlayer {
       ? this.parseSponsorSegments(videoData.description, videoData.duration)
       : [];
     this.renderSponsorMarkers();
+    this._loadSignalSkipSegments(videoData);
 
     // Remember the exact focused card/button in #main-content to restore scroll & focus on player close
     this.lastReturnFocusEl = null;
@@ -1623,8 +1637,14 @@ class VideoPlayer {
     }
 
     // Automatically skip sponsor/ad integrations parsed from description timecodes
-    if (this.pendingResumeTime === 0 && this.sponsorSegments && this.sponsorSegments.length > 0) {
-      this.checkSponsorAutoSkip(cur, dur);
+    // and community-marked segments loaded from the SignalSkip API
+    if (this.pendingResumeTime === 0) {
+      const skippedFromDescription = (this.sponsorSegments && this.sponsorSegments.length > 0)
+        ? this.checkSponsorAutoSkip(cur, dur)
+        : false;
+      if (!skippedFromDescription) {
+        this.checkSignalSkipAutoSkip(cur, dur);
+      }
     }
   }
 
@@ -1759,8 +1779,9 @@ class VideoPlayer {
       track.querySelectorAll('.progress-sponsor-marker').forEach(el => el.remove && el.remove());
     }
     const dur = this.getDuration();
-    if (!dur || dur <= 0 || !this.sponsorSegments || this.sponsorSegments.length === 0) return;
-    for (const seg of this.sponsorSegments) {
+    const segments = [...(this.sponsorSegments || []), ...(this.signalSkipSegments || [])];
+    if (!dur || dur <= 0 || segments.length === 0) return;
+    for (const seg of segments) {
       const marker = document.createElement('div');
       marker.className = 'progress-sponsor-marker';
       const leftPct = Math.max(0, Math.min(100, (seg.start / dur) * 100));
@@ -1771,27 +1792,112 @@ class VideoPlayer {
     }
   }
 
+  _markSponsorSegmentSkipped(seg) {
+    if (!this.skippedSponsorIds) this.skippedSponsorIds = new Set();
+    this.skippedSponsorIds.add(seg.id);
+    // Segments from the description parser and from SignalSkip may cover the same range:
+    // mark every overlapping segment as skipped so a manual rewind never triggers a skip loop.
+    const all = [...(this.sponsorSegments || []), ...(this.signalSkipSegments || [])];
+    for (const other of all) {
+      if (other && other.id !== seg.id && other.start < seg.end && other.end > seg.start) {
+        this.skippedSponsorIds.add(other.id);
+      }
+    }
+  }
+
+  _skipSponsorSegment(seg, curTime, dur, toastMessage) {
+    this._markSponsorSegmentSkipped(seg);
+    this._closeWatchSegment(curTime);
+    const target = dur > 1 ? Math.max(0, Math.min(dur - 0.5, seg.end)) : seg.end;
+    this.lastProgressTime = target;
+    try {
+      this.video.currentTime = target;
+      if (this.hls && typeof this.hls.startLoad === 'function' && !this._isTimeBuffered(target)) {
+        this.hls.startLoad(target);
+      }
+    } catch (e) {}
+    if (dur > 0) this._updateSeekPreviewUI(target, dur);
+    if (this.app && typeof this.app.showToast === 'function') {
+      this.app.showToast(toastMessage);
+    }
+  }
+
   checkSponsorAutoSkip(curTime, totalDuration = 0) {
     if (!this.video || !this.sponsorSegments || this.sponsorSegments.length === 0) return false;
     const dur = totalDuration || this.getDuration() || 0;
     for (const seg of this.sponsorSegments) {
       if (this.skippedSponsorIds && this.skippedSponsorIds.has(seg.id)) continue;
       if (curTime >= seg.start && curTime < seg.end - 1.5) {
-        if (this.skippedSponsorIds) this.skippedSponsorIds.add(seg.id);
-        this._closeWatchSegment(curTime);
-        const target = dur > 1 ? Math.max(0, Math.min(dur - 0.5, seg.end)) : seg.end;
-        this.lastProgressTime = target;
-        try {
-          this.video.currentTime = target;
-          if (this.hls && typeof this.hls.startLoad === 'function' && !this._isTimeBuffered(target)) {
-            this.hls.startLoad(target);
-          }
-        } catch (e) {}
-        if (dur > 0) this._updateSeekPreviewUI(target, dur);
         const skippedSec = Math.max(1, Math.round(seg.end - seg.start));
-        if (this.app && typeof this.app.showToast === 'function') {
-          this.app.showToast(`⏭ Пропущена интеграция (${this.formatTime(skippedSec)})`);
+        this._skipSponsorSegment(seg, curTime, dur, `⏭ Пропущена интеграция (${this.formatTime(skippedSec)})`);
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Load ad/sponsor segments for the current video from the SignalSkip public API
+   * (same endpoint the SignalSkip browser extension uses). Runs in the background
+   * and never blocks playback; failures silently keep description-based skipping.
+   */
+  _loadSignalSkipSegments(videoData) {
+    const token = ++this._signalSkipFetchToken;
+    this.signalSkipSegments = [];
+    if (!videoData || videoData.isLive || !videoData.id) return;
+    const api = this.app && this.app.api;
+    if (!api || typeof api.getSignalSkipSegments !== 'function') return;
+    const videoId = videoData.id;
+    const duration = Math.round(Number(videoData.duration) || 0);
+    Promise.resolve()
+      .then(() => api.getSignalSkipSegments(videoId, duration))
+      .then((segments) => {
+        if (token !== this._signalSkipFetchToken) return;
+        if (!this.currentVideo || this.currentVideo.id !== videoId) return;
+        this.signalSkipSegments = this.filterSignalSkipSegments(segments);
+        this.renderSponsorMarkers();
+      })
+      .catch(() => {});
+  }
+
+  filterSignalSkipSegments(segments) {
+    if (!Array.isArray(segments)) return [];
+    const valid = [];
+    for (const raw of segments) {
+      if (!raw) continue;
+      const categoryId = Number(raw.category_id);
+      if (!SIGNAL_SKIP_AUTO_SKIP_CATEGORIES.has(categoryId)) continue;
+      const start = Number(raw.start);
+      const end = Number(raw.end);
+      if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || end <= start) continue;
+      valid.push({ id: `signalskip_${start}_${end}`, start, end, categoryId, source: 'signalskip' });
+    }
+    valid.sort((a, b) => a.start - b.start);
+    // Merge touching/overlapping segments so an adjacent pair is skipped in one jump
+    const merged = [];
+    for (const seg of valid) {
+      const prev = merged[merged.length - 1];
+      if (prev && seg.start <= prev.end + 0.25) {
+        if (seg.end > prev.end) {
+          prev.end = seg.end;
+          prev.id = `signalskip_${prev.start}_${prev.end}`;
         }
+      } else {
+        merged.push({ ...seg });
+      }
+    }
+    return merged;
+  }
+
+  checkSignalSkipAutoSkip(curTime, totalDuration = 0) {
+    if (!this.video || !this.signalSkipSegments || this.signalSkipSegments.length === 0) return false;
+    const dur = totalDuration || this.getDuration() || 0;
+    for (const seg of this.signalSkipSegments) {
+      if (this.skippedSponsorIds && this.skippedSponsorIds.has(seg.id)) continue;
+      if (curTime >= seg.start && curTime < seg.end - 0.5) {
+        const skippedSec = Math.max(1, Math.round(seg.end - seg.start));
+        const label = SIGNAL_SKIP_CATEGORY_LABELS[seg.categoryId] || SIGNAL_SKIP_CATEGORY_LABELS[4];
+        this._skipSponsorSegment(seg, curTime, dur, `⏭ Пропущено: ${label} (${this.formatTime(skippedSec)})`);
         return true;
       }
     }
@@ -1906,6 +2012,8 @@ class VideoPlayer {
     this.isPlaying = false;
     this.currentVideo = null;
     this.sponsorSegments = [];
+    this.signalSkipSegments = [];
+    this._signalSkipFetchToken++;
     this.skippedSponsorIds = new Set();
     this.renderSponsorMarkers();
 

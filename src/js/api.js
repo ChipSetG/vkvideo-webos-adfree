@@ -38,6 +38,10 @@ class VKApi {
     this._anonymTokenPromise = null;
     this._categoryCache = new Map();
     this._trendingCache = new Map();
+    // SignalSkip (https://signalskip.com) segments API used by its browser extension.
+    this.signalSkipApiBase = 'https://vkadskip-api.star-tech.dev';
+    this.signalSkipApiVersion = '3.1.0';
+    this._signalSkipCache = new Map();
   }
 
   isAuthorized() {
@@ -829,6 +833,70 @@ class VKApi {
       throw firstError || new Error('Видео не найдено или доступ ограничен');
     }
     return this._formatVideoDetails(item, resp);
+  }
+
+  /**
+   * Fetch community-marked ad/sponsor segments for a VK video from the SignalSkip
+   * public API (the same backend and contract used by the SignalSkip extension,
+   * https://signalskip.com, v3.1.0):
+   *   GET https://vkadskip-api.star-tech.dev/video-calculated
+   *       ?video_id=<owner_id>_<video_id>&duration=<sec>&v=3.1.0
+   * Returns an array of { category_id, start, end } (seconds) or HTTP 204 when
+   * there are no segments. Only the public video id and duration are sent:
+   * no VK token, no account data, no telemetry.
+   * Categories: 3 = intro, 4 = sponsor, 5 = self-promotion, 6 = credits.
+   */
+  async getSignalSkipSegments(videoId, duration = 0) {
+    const id = String(videoId || '').replace(/^video/, '').trim();
+    if (!/^-?\d+_\d+$/.test(id)) return [];
+    const dur = Math.max(0, Math.round(Number(duration) || 0));
+    const cacheKey = `${id}:${dur}`;
+    const cached = this._signalSkipCache.get(cacheKey);
+    if (cached && Date.now() - cached.time < 10 * 60 * 1000) {
+      return cached.segments;
+    }
+
+    const params = new URLSearchParams({ video_id: id, v: this.signalSkipApiVersion });
+    if (dur > 0) params.set('duration', String(dur));
+    const url = `${this.signalSkipApiBase}/video-calculated?${params.toString()}`;
+
+    try {
+      const resp = await this._fetchWithTimeout(url, {
+        headers: { 'Accept': 'application/json' },
+        credentials: 'omit'
+      }, 5000);
+
+      if (resp.status === 204) {
+        this._signalSkipCache.set(cacheKey, { segments: [], time: Date.now() });
+        return [];
+      }
+      if (!resp.ok) {
+        throw new Error(`HTTP ${resp.status}`);
+      }
+
+      const data = await resp.json();
+      const segments = Array.isArray(data)
+        ? data.map((s) => ({
+            category_id: Number(s && s.category_id),
+            start: Number(s && s.start),
+            end: Number(s && s.end)
+          }))
+          .filter((s) =>
+            Number.isFinite(s.category_id) &&
+            Number.isFinite(s.start) &&
+            Number.isFinite(s.end) &&
+            s.start >= 0 &&
+            s.end > s.start
+          )
+          .sort((a, b) => a.start - b.start)
+        : [];
+      this._signalSkipCache.set(cacheKey, { segments, time: Date.now() });
+      return segments;
+    } catch (e) {
+      // Network errors / timeouts are not cached so the next playback can retry.
+      console.warn('[VKApi] SignalSkip segments unavailable:', e && e.message);
+      return [];
+    }
   }
 
   /**

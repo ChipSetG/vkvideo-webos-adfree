@@ -936,3 +936,154 @@ test('VideoPlayer - black-screen hardening: Direct/HLS await Shaka destroy, queu
     delete win.shaka;
   }
 });
+
+test('VideoPlayer - SignalSkip API segments auto-skip intro/sponsor/self-promo, merge adjacent segments, keep credits', async () => {
+  const app = new MockApp();
+  const apiCalls = [];
+  app.api = {
+    getSignalSkipSegments: async (videoId, duration) => {
+      apiCalls.push({ videoId, duration });
+      return [
+        { category_id: 4, start: 549, end: 574 },
+        { category_id: 3, start: 0, end: 19 },
+        { category_id: 5, start: 120, end: 150 },
+        { category_id: 6, start: 1900, end: 1950 },   // credits: not auto-skipped by default
+        { category_id: 4, start: 300, end: 320 },
+        { category_id: 4, start: 320.1, end: 340 },   // adjacent sponsor block -> merged with previous
+        { category_id: 4, start: 400, end: 400 },     // zero length -> ignored
+        { category_id: 4, start: -10, end: 5 }        // negative start -> ignored
+      ];
+    }
+  };
+  const player = new VideoPlayer(app);
+  player.video.duration = 2000;
+  player.video.paused = false;
+
+  try {
+    player.loadAndPlay({
+      id: '-213802301_456241564',
+      title: 'Контакты на улице | Новогодний выпуск 2027',
+      duration: 2000,
+      streams: { hls: 'https://cdn.vk.com/signalskip.m3u8' }
+    });
+    await new Promise(r => setTimeout(r, 0));
+
+    assert.deepEqual(apiCalls, [{ videoId: '-213802301_456241564', duration: 2000 }], 'SignalSkip API must be queried once with video id and duration');
+    assert.equal(player.sponsorSegments.length, 0, 'description has no chapters here');
+    assert.deepEqual(
+      player.signalSkipSegments.map(s => [s.categoryId, s.start, s.end]),
+      [[3, 0, 19], [5, 120, 150], [4, 300, 340], [4, 549, 574]],
+      'Only intro/sponsor/self-promo segments survive, sorted and with adjacent blocks merged'
+    );
+    assert.equal(player.signalSkipSegments.every(s => s.source === 'signalskip'), true);
+
+    // Intro (category 3) at the very start
+    player.video.currentTime = 0.5;
+    player.onTimeUpdate();
+    assert.equal(player.video.currentTime, 19, 'Intro segment must be skipped to its end');
+    assert.ok(app.toasts.some(t => t.includes('заставка') && t.includes('0:19')), 'Intro skip must show a toast');
+
+    // Already skipped segment: manual rewind must not trap the viewer
+    player.video.currentTime = 5;
+    player.onTimeUpdate();
+    assert.equal(player.video.currentTime, 5, 'Rewinding into an already skipped segment must stay there');
+
+    // Sponsor (category 4)
+    player.video.currentTime = 560;
+    player.onTimeUpdate();
+    assert.equal(player.video.currentTime, 574, 'Sponsor segment must be skipped end-to-end');
+    assert.ok(app.toasts.some(t => t.includes('рекламная вставка') && t.includes('0:25')), 'Sponsor skip toast');
+
+    // Merged adjacent sponsor segments
+    player.video.currentTime = 305;
+    player.onTimeUpdate();
+    assert.equal(player.video.currentTime, 340, 'Touching sponsor segments must be skipped as one block');
+    assert.ok(app.toasts.some(t => t.includes('рекламная вставка') && t.includes('0:40')), 'Merged sponsor toast');
+
+    // Self-promotion (category 5)
+    player.video.currentTime = 125;
+    player.onTimeUpdate();
+    assert.equal(player.video.currentTime, 150, 'Self-promotion segment must be skipped');
+    assert.ok(app.toasts.some(t => t.includes('самореклама') && t.includes('0:30')), 'Self-promotion toast');
+
+    // Credits (category 6) are not auto-skipped (matches SignalSkip defaults)
+    player.video.currentTime = 1910;
+    player.onTimeUpdate();
+    assert.equal(player.video.currentTime, 1910, 'Credits must stay playable');
+  } finally {
+    player.close();
+  }
+});
+
+test('VideoPlayer - description and SignalSkip segments covering the same range are skipped once together', async () => {
+  const app = new MockApp();
+  app.api = {
+    getSignalSkipSegments: async () => [{ category_id: 4, start: 560, end: 600 }]
+  };
+  const player = new VideoPlayer(app);
+  player.video.duration = 1400;
+  player.video.paused = false;
+
+  const desc = '0:00 — Вступление\n09:00 — Интеграция: спонсор\n12:00 — Основная часть';
+  try {
+    player.loadAndPlay({
+      id: '-100_200',
+      title: 'Пересечение сегментов',
+      description: desc,
+      duration: 1400,
+      streams: { hls: 'https://cdn.vk.com/overlap.m3u8' }
+    });
+    await new Promise(r => setTimeout(r, 0));
+
+    assert.deepEqual(player.sponsorSegments.map(s => [s.start, s.end]), [[540, 720]]);
+    assert.deepEqual(player.signalSkipSegments.map(s => [s.start, s.end]), [[560, 600]]);
+
+    player.video.currentTime = 550;
+    player.onTimeUpdate();
+    assert.equal(player.video.currentTime, 720, 'Description integration must be skipped to its end');
+    assert.ok(app.toasts.some(t => t.includes('Пропущена интеграция')));
+
+    // Both description and SignalSkip overlap here; manual rewind must remain untouched
+    player.video.currentTime = 570;
+    player.onTimeUpdate();
+    assert.equal(player.video.currentTime, 570, 'Overlapping SignalSkip segment must not re-skip after manual rewind');
+  } finally {
+    player.close();
+  }
+});
+
+test('VideoPlayer - stale SignalSkip responses are ignored on video switch, close clears segments, live streams skip the request', async () => {
+  const pending = [];
+  const app = new MockApp();
+  app.api = {
+    getSignalSkipSegments: (videoId, duration) => new Promise((resolve) => {
+      pending.push({ videoId, duration, resolve });
+    })
+  };
+  const player = new VideoPlayer(app);
+
+  try {
+    player.loadAndPlay({ id: '-10_1', title: 'A', duration: 500, streams: { hls: 'https://cdn.vk.com/a.m3u8' } });
+    player.loadAndPlay({ id: '-10_2', title: 'B', duration: 600, streams: { hls: 'https://cdn.vk.com/b.m3u8' } });
+    await new Promise(r => setTimeout(r, 0));
+    assert.equal(pending.length, 2);
+
+    pending[0].resolve([{ category_id: 4, start: 1, end: 2 }]);
+    await new Promise(r => setTimeout(r, 0));
+    assert.equal(player.signalSkipSegments.length, 0, 'Stale response for the previous video must be ignored');
+
+    pending[1].resolve([{ category_id: 4, start: 30, end: 40 }]);
+    await new Promise(r => setTimeout(r, 0));
+    assert.deepEqual(player.signalSkipSegments.map(s => [s.start, s.end]), [[30, 40]]);
+
+    player.close();
+    assert.equal(player.signalSkipSegments.length, 0, 'close() must clear SignalSkip segments');
+
+    pending.length = 0;
+    player.loadAndPlay({ id: '-10_3', title: 'Live', isLive: true, duration: 0, streams: { hls: 'https://cdn.vk.com/live.m3u8' } });
+    await new Promise(r => setTimeout(r, 0));
+    assert.equal(pending.length, 0, 'Live streams must not query SignalSkip');
+  } finally {
+    player.close();
+  }
+});
