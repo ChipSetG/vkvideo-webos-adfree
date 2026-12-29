@@ -140,13 +140,9 @@
           </div>
 
           <div class="controls-right">
-            <button class="player-btn focusable" id="btn-quality">
-              <svg viewBox="0 0 24 24"><path d="M19 4H5c-1.11 0-2 .9-2 2v12c0 1.1.89 2 2 2h14c1.1 0 2-.9 2-2V6c0-1.1-.9-2-2-2zm0 14H5V6h14v12z"/></svg>
-              <span>Качество</span>
-            </button>
-            <button class="player-btn focusable" id="btn-speed">
-              <svg viewBox="0 0 24 24"><path d="M20.38 8.57l-1.23 1.85a8 8 0 0 1-.22 7.58H5.07A8 8 0 0 1 15.58 6.85l1.85-1.23A10 10 0 0 0 3.35 19a2 2 0 0 0 1.72 1h13.85a2 2 0 0 0 1.74-1 10 10 0 0 0-.28-10.43zM10.59 15.41a2 2 0 1 0 2.83-2.83l-4-4-1.41 1.41 2.58 2.59z"/></svg>
-              <span>Скорость</span>
+            <button class="player-btn focusable" id="btn-player-settings" aria-label="Настройки воспроизведения">
+              <svg viewBox="0 0 24 24"><path d="M19.14 12.94c.04-.3.06-.61.06-.94 0-.32-.02-.64-.07-.94l2.03-1.58a.49.49 0 0 0 .12-.61l-1.92-3.32a.488.488 0 0 0-.59-.22l-2.39.96c-.5-.38-1.03-.7-1.62-.94l-.36-2.54a.484.484 0 0 0-.48-.41h-3.84c-.24 0-.43.17-.47.41l-.36 2.54c-.59.24-1.13.57-1.62.94l-2.39-.96c-.22-.08-.47 0-.59.22L2.74 8.87c-.12.21-.08.47.12.61l2.03 1.58c-.05.3-.09.63-.09.94s.02.64.07.94l-2.03 1.58a.49.49 0 0 0-.12.61l1.92 3.32c.12.22.37.29.59.22l2.39-.96c.5.38 1.03.7 1.62.94l.36 2.54c.05.24.24.41.48.41h3.84c.24 0 .44-.17.47-.41l.36-2.54c.59-.24 1.13-.56 1.62-.94l2.39.96c.22.08.47 0 .59-.22l1.92-3.32c.12-.22.07-.47-.12-.61l-2.01-1.58zM12 15.6c-1.98 0-3.6-1.62-3.6-3.6s1.62-3.6 3.6-3.6 3.6 1.62 3.6 3.6-1.62 3.6-3.6 3.6z"/></svg>
+              <span>Настройки</span>
             </button>
             <button class="player-btn player-btn-close focusable" id="btn-close-player">
               <svg viewBox="0 0 24 24"><path d="M19 6.41L17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z"/></svg>
@@ -158,22 +154,33 @@
     </div>
   </div>
 
-  <!-- Quality Modal Popup -->
-  <div class="modal-overlay" id="quality-modal">
-    <div class="modal-card">
-      <div class="modal-title">Выбор разрешения видео</div>
-      <div class="modal-options" id="quality-options-list">
-        <!-- Rendered by app.js -->
+  <!-- Player Settings Mini-Menu (gear popup, bottom-right, TV remote friendly) -->
+  <div class="modal-overlay player-settings-overlay" id="player-settings-modal" role="dialog" aria-label="Настройки воспроизведения">
+    <div class="player-settings-card">
+      <div class="player-settings-header">
+        <div class="player-settings-title">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M19.14 12.94c.04-.3.06-.61.06-.94 0-.32-.02-.64-.07-.94l2.03-1.58a.49.49 0 0 0 .12-.61l-1.92-3.32a.488.488 0 0 0-.59-.22l-2.39.96c-.5-.38-1.03-.7-1.62-.94l-.36-2.54a.484.484 0 0 0-.48-.41h-3.84c-.24 0-.43.17-.47.41l-.36 2.54c-.59.24-1.13.57-1.62.94l-2.39-.96c-.22-.08-.47 0-.59.22L2.74 8.87c-.12.21-.08.47.12.61l2.03 1.58c-.05.3-.09.63-.09.94s.02.64.07.94l-2.03 1.58a.49.49 0 0 0-.12.61l1.92 3.32c.12.22.37.29.59.22l2.39-.96c.5.38 1.03.7 1.62.94l.36 2.54c.05.24.24.41.48.41h3.84c.24 0 .44-.17.47-.41l.36-2.54c.59-.24 1.13-.56 1.62-.94l2.39.96c.22.08.47 0 .59-.22l1.92-3.32c.12-.22.07-.47-.12-.61l-2.01-1.58zM12 15.6c-1.98 0-3.6-1.62-3.6-3.6s1.62-3.6 3.6-3.6 3.6 1.62 3.6 3.6-1.62 3.6-3.6 3.6z"/></svg>
+          <span>Настройки</span>
+        </div>
+        <span class="player-settings-hint">OK — выбрать · Назад — закрыть</span>
       </div>
-    </div>
-  </div>
 
-  <!-- Speed Modal Popup -->
-  <div class="modal-overlay" id="speed-modal">
-    <div class="modal-card">
-      <div class="modal-title">Скорость воспроизведения</div>
-      <div class="modal-options" id="speed-options-list">
-        <!-- Rendered by app.js -->
+      <div class="player-settings-section" id="ps-quality-section">
+        <div class="player-settings-label">Качество</div>
+        <div class="player-settings-chips ps-chips-quality" id="ps-quality-chips"></div>
+      </div>
+
+      <div class="player-settings-section" id="ps-speed-section">
+        <div class="player-settings-label">Скорость воспроизведения</div>
+        <div class="player-settings-chips ps-chips-speed" id="ps-speed-chips"></div>
+      </div>
+
+      <div class="player-settings-section" id="ps-skip-section">
+        <div class="player-settings-label">
+          <span>Пропускать рекламные вставки</span>
+          <span class="player-settings-saved">сохраняется для всех видео</span>
+        </div>
+        <div class="player-settings-chips ps-chips-skip" id="ps-skip-chips"></div>
       </div>
     </div>
   </div>

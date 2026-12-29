@@ -377,4 +377,96 @@ describe('Spatial Navigation & LG Remote Tests', () => {
         assert.equal(realNav.currentFocused && realNav.currentFocused.id, 'btn-rewind', 'Right on OSD button after committed seek must navigate to next button (btn-rewind)');
         assert.equal(mockApp.player.isSeeking, false, 'Navigating OSD buttons must clear post-seek safety flag');
     });
+
+    test('10. Player settings gear is reachable/navigable with remote; popup chips navigate by arrows and Back closes via handleBack', async () => {
+        const localEnv = setupMockEnvironment();
+        await import('../src/js/navigation.js');
+        const SpatialNavigation = globalThis.SpatialNavigation;
+
+        localEnv.root.appendChild(localEnv.doc.getElementById('sidebar'));
+        const playerContainer = new MockElement('div', 'player-container');
+        playerContainer.style.display = 'block';
+        const osd = new MockElement('div', 'player-osd');
+        const playBtn = new MockElement('button', 'btn-play-pause', 'player-btn focusable');
+        const rewindBtn = new MockElement('button', 'btn-rewind', 'player-btn focusable');
+        const forwardBtn = new MockElement('button', 'btn-forward', 'player-btn focusable');
+        const settingsBtn = new MockElement('button', 'btn-player-settings', 'player-btn focusable');
+        const closeBtn = new MockElement('button', 'btn-close-player', 'player-btn focusable');
+        for (const b of [playBtn, rewindBtn, forwardBtn, settingsBtn, closeBtn]) osd.appendChild(b);
+        playerContainer.appendChild(osd);
+        localEnv.root.appendChild(playerContainer);
+        for (const b of [playBtn, rewindBtn, forwardBtn, settingsBtn, closeBtn]) localEnv.elements.set(b.id, b);
+
+        let toggleCount = 0;
+        let settingsClicks = 0;
+        settingsBtn.addEventListener('click', () => { settingsClicks++; });
+
+        const modal = new MockElement('div', 'player-settings-modal', 'modal-overlay player-settings-overlay');
+        modal.style.display = 'none';
+        const qualityChip = new MockElement('button', '', 'ps-chip focusable active');
+        qualityChip.setRect(600, 900, 160, 54);
+        const speedChip = new MockElement('button', '', 'ps-chip focusable');
+        speedChip.setRect(600, 1072, 110, 54);
+        const skipChip = new MockElement('button', '', 'ps-chip focusable');
+        skipChip.setRect(700, 900, 230, 72);
+        modal.appendChild(qualityChip);
+        modal.appendChild(speedChip);
+        modal.appendChild(skipChip);
+        localEnv.elements.set('player-settings-modal', modal);
+        localEnv.root.appendChild(modal);
+
+        let backCalls = 0;
+        const mockApp = {
+            currentSection: 'home',
+            isModalOpen: () => modal.style.display === 'flex',
+            handleBack: () => {
+                backCalls++;
+                if (modal.style.display === 'flex') {
+                    modal.style.display = 'none';
+                    realNav.setFocus(settingsBtn, false);
+                }
+            },
+            player: {
+                container: playerContainer,
+                osd,
+                playBtn,
+                isSeeking: false,
+                seekCommitTimer: null,
+                video: { paused: false },
+                togglePlay: () => { toggleCount++; },
+                wakeOSD: () => {},
+                hideOSD: () => {}
+            }
+        };
+        const realNav = new SpatialNavigation(mockApp);
+
+        // Right over OSD buttons passes through gear before exit
+        realNav.setFocus(forwardBtn, false);
+        realNav.handleKeyDown({ keyCode: 39, preventDefault: () => {} });
+        assert.equal(realNav.currentFocused, settingsBtn, 'Right from +10s must focus the settings gear');
+        realNav.handleKeyDown({ keyCode: 39, preventDefault: () => {} });
+        assert.equal(realNav.currentFocused, closeBtn, 'Right from gear must focus Exit');
+
+        // OK on gear opens the settings menu (click handler), not play/pause
+        realNav.setFocus(settingsBtn, false);
+        realNav.handleKeyDown({ keyCode: 13, preventDefault: () => {} });
+        assert.equal(settingsClicks, 1, 'OK on settings gear must activate it');
+        assert.equal(toggleCount, 0, 'OK on gear must not toggle playback');
+        modal.style.display = 'flex';
+        realNav.setFocus(qualityChip, false);
+
+        // Arrow navigation inside the open popup stays inside the modal
+        realNav.handleKeyDown({ keyCode: 39, preventDefault: () => {} });
+        assert.equal(realNav.currentFocused, speedChip, 'Right arrow moves between chips inside the settings popup');
+        realNav.handleKeyDown({ keyCode: 40, preventDefault: () => {} });
+        assert.equal(realNav.currentFocused, skipChip, 'Down arrow moves from speed chips to ad-skip toggles');
+        realNav.handleKeyDown({ keyCode: 13, preventDefault: () => {} });
+        assert.equal(toggleCount, 0, 'OK inside the popup must not leak to play/pause');
+
+        // Back/Return closes the popup via handleBack and returns focus to the gear
+        realNav.handleKeyDown({ keyCode: 461, preventDefault: () => {} });
+        assert.equal(backCalls, 1, 'Back key must close the settings popup');
+        assert.equal(modal.style.display, 'none');
+        assert.equal(realNav.currentFocused, settingsBtn, 'Focus returns to the gear after closing settings');
+    });
 });

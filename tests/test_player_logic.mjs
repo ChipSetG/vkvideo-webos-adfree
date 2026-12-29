@@ -200,25 +200,20 @@ test('VideoPlayer - Live Stream Mode disables seek and shows LIVE badge', async 
 
   // Verify live stream hides seek controls and disables track focus
   const rewindBtn = globalThis.document.getElementById('btn-rewind');
-  const speedBtn = globalThis.document.getElementById('btn-speed');
+  const settingsBtn = globalThis.document.getElementById('btn-player-settings');
   const track = globalThis.document.getElementById('progress-track');
   assert.equal(rewindBtn.style.display, 'none', 'Rewind button must be hidden in Live mode');
-  assert.equal(speedBtn.style.display, 'none', 'Speed button must be hidden in Live mode');
+  assert.notEqual(settingsBtn.style.display, 'none', 'Settings gear must stay available in Live mode (speed section is hidden inside)');
   assert.equal(track.classList.contains('focusable'), false, 'Progress track must not be focusable in Live mode');
   player.close();
 });
 
-test('VideoPlayer - loadAndPlay resets stale progress bar widths and speed label for new video', async () => {
+test('VideoPlayer - loadAndPlay resets stale progress bar widths and playback speed for new video', async () => {
   const app = new MockApp();
   const player = new VideoPlayer(app);
 
-  // Set up mock speed button with span
-  const speedBtn = globalThis.document.getElementById('btn-speed');
-  const spanEl = { textContent: 'Скорость' };
-  speedBtn.querySelector = () => spanEl;
-
   player.setSpeed(1.5);
-  assert.equal(spanEl.textContent, 'Скорость · 1.5x');
+  assert.equal(player.video.playbackRate, 1.5, 'setSpeed must change video playbackRate');
 
   // Simulate previous playback position on bars
   player.progressBar.style.width = '75%';
@@ -234,7 +229,7 @@ test('VideoPlayer - loadAndPlay resets stale progress bar widths and speed label
   assert.equal(player.progressBar.style.width, '0%', 'Progress bar must reset immediately on new loadAndPlay');
   assert.equal(player.thumb.style.left, '0%', 'Progress thumb must reset immediately on new loadAndPlay');
   assert.equal(player.bufferedBar.style.width, '0%', 'Buffered bar must reset immediately on new loadAndPlay');
-  assert.equal(spanEl.textContent, 'Скорость', 'Speed label must reset to default on new video');
+  assert.equal(player.video.playbackRate, 1, 'Playback speed must reset to 1x on new video');
   player.close();
 });
 

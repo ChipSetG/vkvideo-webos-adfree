@@ -210,7 +210,7 @@ class SpatialNavigation {
         if (osdHidden) {
           // Standard Smart TV rule: when OSD is hidden, OK always toggles play/pause immediately (never clicks stale background controls)
           player.togglePlay();
-        } else if (this.currentFocused && ['btn-quality', 'btn-speed', 'btn-close-player', 'btn-rewind', 'btn-forward'].includes(this.currentFocused.id)) {
+        } else if (this.currentFocused && ['btn-player-settings', 'btn-close-player', 'btn-rewind', 'btn-forward'].includes(this.currentFocused.id)) {
           this.currentFocused.click();
         } else {
           player.togglePlay();
@@ -236,8 +236,7 @@ class SpatialNavigation {
               document.getElementById('btn-play-pause'),
               document.getElementById('btn-rewind'),
               document.getElementById('btn-forward'),
-              document.getElementById('btn-quality'),
-              document.getElementById('btn-speed'),
+              document.getElementById('btn-player-settings'),
               document.getElementById('btn-close-player')
             ].filter(btn => btn && (!btn.style || btn.style.display !== 'none'));
 
@@ -624,7 +623,7 @@ class SpatialNavigation {
       }
 
       if (scroll) {
-        const scroller = element.closest('.video-grid, .modal-options, #quality-options-list, #profiles-list');
+        const scroller = element.closest('.video-grid, .modal-options, #profiles-list');
         const horizScroller = element.closest('.channels-carousel, .shelf-row');
         if (scroller && typeof scroller.scrollTop === 'number' && scroller.clientHeight > 0) {
           const elRect = element.getBoundingClientRect();

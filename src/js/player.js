@@ -6,13 +6,20 @@
 // SignalSkip segment categories (same ids as the SignalSkip browser extension):
 // 3 = intro, 4 = sponsor, 5 = self-promotion, 6 = credits.
 // Defaults mirror SignalSkip: auto-skip intro/sponsor/self-promotion, never auto-skip credits.
-const SIGNAL_SKIP_AUTO_SKIP_CATEGORIES = new Set([3, 4, 5]);
 const SIGNAL_SKIP_CATEGORY_LABELS = {
   3: 'заставка',
   4: 'рекламная вставка',
   5: 'самореклама',
   6: 'титры'
 };
+// User-selectable ad insertion types (saved for all videos in localStorage).
+const PLAYER_SKIP_CATEGORIES_STORAGE_KEY = 'vk_player_skip_categories';
+const PLAYER_SKIP_SETTING_OPTIONS = [
+  { id: 3, label: 'Заставки' },
+  { id: 4, label: 'Рекламные вставки' },
+  { id: 5, label: 'Самореклама' }
+];
+const PLAYER_SKIP_DEFAULT_CATEGORIES = [3, 4, 5];
 
 class VideoPlayer {
   constructor(app) {
@@ -96,8 +103,11 @@ class VideoPlayer {
     this.pendingCloseTimer = null;
     this._lastProgressSaveMs = 0;
     this.sponsorSegments = [];
+    this._rawSponsorSegments = [];
     this.signalSkipSegments = [];
+    this._rawSignalSkipSegments = [];
     this._signalSkipFetchToken = 0;
+    this.skipCategories = this._loadSkipCategories();
     this.skippedSponsorIds = new Set();
     this._serverHistoryReported = false;
     this._watchSegStart = null;
@@ -511,10 +521,12 @@ class VideoPlayer {
     this.video.addEventListener('loadedmetadata', () => {
       const dur = this.getDuration();
       if (this.currentVideo && !this.currentVideo.isLive && this.currentVideo.description && dur > 0) {
-        if (!this.sponsorSegments || this.sponsorSegments.length === 0) {
-          this.sponsorSegments = this.parseSponsorSegments(this.currentVideo.description, dur);
+        if (!this._rawSponsorSegments || this._rawSponsorSegments.length === 0) {
+          this._rawSponsorSegments = this.parseSponsorSegments(this.currentVideo.description, dur);
+          this._applySkipSettings(false);
+        } else {
+          this.renderSponsorMarkers();
         }
-        this.renderSponsorMarkers();
       }
       if (this.pendingResumeTime > 0) {
         if (dur > 0 && this.pendingResumeTime >= dur - 10) {
@@ -641,11 +653,12 @@ class VideoPlayer {
 
     this.currentVideo = videoData;
     this.skippedSponsorIds = new Set();
-    this.sponsorSegments = (!videoData.isLive)
+    this._rawSponsorSegments = (!videoData.isLive)
       ? this.parseSponsorSegments(videoData.description, videoData.duration)
       : [];
-    this.renderSponsorMarkers();
+    this._rawSignalSkipSegments = [];
     this._loadSignalSkipSegments(videoData);
+    this._applySkipSettings();
 
     // Remember the exact focused card/button in #main-content to restore scroll & focus on player close
     this.lastReturnFocusEl = null;
@@ -685,7 +698,6 @@ class VideoPlayer {
     if (this.timeTotalEl) this.timeTotalEl.textContent = videoData.isLive ? 'В ЭФИРЕ' : '0:00';
     if (this.timeRemainingEl) this.timeRemainingEl.textContent = '';
     this._updateLiveControlsState(Boolean(videoData.isLive));
-    this._updateSpeedButtonLabel(1.0);
     this.qualityBadgeEl.textContent = 'Определение...';
     this.showBuffering(true);
 
@@ -1467,15 +1479,6 @@ class VideoPlayer {
     this.seekAccelerated(seconds > 0 ? 1 : -1);
   }
 
-  _updateSpeedButtonLabel(speed) {
-    const speedBtn = typeof document !== 'undefined' ? document.getElementById('btn-speed') : null;
-    if (!speedBtn || typeof speedBtn.querySelector !== 'function') return;
-    const labelSpan = speedBtn.querySelector('span');
-    if (labelSpan) {
-      labelSpan.textContent = (speed && Math.abs(speed - 1.0) > 0.01) ? `Скорость · ${speed}x` : 'Скорость';
-    }
-  }
-
   _updateLiveControlsState(isLive) {
     if (typeof document === 'undefined') return;
     const toggleVis = (id, show) => {
@@ -1484,7 +1487,6 @@ class VideoPlayer {
     };
     toggleVis('btn-rewind', !isLive);
     toggleVis('btn-forward', !isLive);
-    toggleVis('btn-speed', !isLive);
     const track = document.getElementById('progress-track');
     if (track && track.classList) {
       if (isLive) track.classList.remove('focusable');
@@ -1494,7 +1496,6 @@ class VideoPlayer {
 
   setSpeed(speed) {
     this.video.playbackRate = speed;
-    this._updateSpeedButtonLabel(speed);
     this.app.showToast(`Скорость: ${speed}x`);
     this.wakeOSD();
   }
@@ -1749,20 +1750,24 @@ class VideoPlayer {
       }
 
       if (isAd && end > ch.start + 6) {
+        // Self-promotion chapters (channel subscription / merch) map to SignalSkip category 5,
+        // everything else is a sponsor integration (category 4).
+        const isSelfPromo = /(подписк[ау]\s+на\s+|наш\s+(?:мерч|магазин)|самореклам)/i.test(ch.label);
         rawAdSegments.push({
           id: `${ch.start}_${end}`,
           start: ch.start,
           end: end,
-          label: ch.label
+          label: ch.label,
+          categoryId: isSelfPromo ? 5 : 4
         });
       }
     }
 
-    // Merge contiguous ad segments
+    // Merge contiguous ad segments of the same type
     const merged = [];
     for (const seg of rawAdSegments) {
       const prev = merged[merged.length - 1];
-      if (prev && seg.start - prev.end <= 2) {
+      if (prev && seg.start - prev.end <= 2 && prev.categoryId === seg.categoryId) {
         prev.end = seg.end;
         prev.id = `${prev.start}_${prev.end}`;
       } else {
@@ -1843,6 +1848,7 @@ class VideoPlayer {
    */
   _loadSignalSkipSegments(videoData) {
     const token = ++this._signalSkipFetchToken;
+    this._rawSignalSkipSegments = [];
     this.signalSkipSegments = [];
     if (!videoData || videoData.isLive || !videoData.id) return;
     const api = this.app && this.app.api;
@@ -1854,10 +1860,101 @@ class VideoPlayer {
       .then((segments) => {
         if (token !== this._signalSkipFetchToken) return;
         if (!this.currentVideo || this.currentVideo.id !== videoId) return;
-        this.signalSkipSegments = this.filterSignalSkipSegments(segments);
-        this.renderSponsorMarkers();
+        this._rawSignalSkipSegments = Array.isArray(segments) ? segments : [];
+        // Do not reset skipped IDs here: the response may arrive after a description-based
+        // integration was already skipped in the same range.
+        this._applySkipSettings(false);
       })
       .catch(() => {});
+  }
+
+  _loadSkipCategories() {
+    const defaults = () => new Set(PLAYER_SKIP_DEFAULT_CATEGORIES);
+    try {
+      if (typeof localStorage === 'undefined') return defaults();
+      const raw = localStorage.getItem(PLAYER_SKIP_CATEGORIES_STORAGE_KEY);
+      if (raw === null || raw === undefined || raw === '') return defaults();
+      const parsed = JSON.parse(raw);
+      if (!Array.isArray(parsed)) return defaults();
+      const allowed = new Set(PLAYER_SKIP_SETTING_OPTIONS.map(o => o.id));
+      const result = new Set();
+      parsed.forEach(v => {
+        const n = Number(v);
+        if (allowed.has(n)) result.add(n);
+      });
+      return result;
+    } catch (e) {
+      return defaults();
+    }
+  }
+
+  _saveSkipCategories() {
+    try {
+      if (typeof localStorage === 'undefined') return;
+      localStorage.setItem(PLAYER_SKIP_CATEGORIES_STORAGE_KEY, JSON.stringify(this.getEnabledSkipCategories()));
+    } catch (e) {}
+  }
+
+  getSkipSettingOptions() {
+    return PLAYER_SKIP_SETTING_OPTIONS.map(o => ({ ...o }));
+  }
+
+  getEnabledSkipCategories() {
+    if (!this.skipCategories) return [];
+    const list = [];
+    this.skipCategories.forEach(v => {
+      const n = Number(v);
+      if (Number.isFinite(n) && !list.includes(n)) list.push(n);
+    });
+    return list.sort((a, b) => a - b);
+  }
+
+  isSkipCategoryEnabled(categoryId) {
+    return Boolean(this.skipCategories && this.skipCategories.has(Number(categoryId)));
+  }
+
+  setSkipCategory(categoryId, enabled) {
+    const id = Number(categoryId);
+    if (!PLAYER_SKIP_SETTING_OPTIONS.some(o => o.id === id)) return false;
+    if (!this.skipCategories) this.skipCategories = this._loadSkipCategories();
+    if (enabled) this.skipCategories.add(id);
+    else this.skipCategories.delete(id);
+    this._saveSkipCategories();
+    this._applySkipSettings(true);
+    return this.skipCategories.has(id);
+  }
+
+  toggleSkipCategory(categoryId) {
+    return this.setSkipCategory(categoryId, !this.isSkipCategoryEnabled(categoryId));
+  }
+
+  /**
+   * Recompute active skip segments from raw description/SignalSkip data
+   * according to the user's saved ad-type choices. Setting changes reset
+   * skipped IDs so newly enabled segments are skipped as expected.
+   */
+  _applySkipSettings(resetSkipped = false) {
+    if (!this.skipCategories) this.skipCategories = this._loadSkipCategories();
+    if (resetSkipped) this.skippedSponsorIds = new Set();
+    this.sponsorSegments = (this._rawSponsorSegments || [])
+      .filter(seg => this.isSkipCategoryEnabled(seg.categoryId || 4));
+    this.signalSkipSegments = this.filterSignalSkipSegments(this._rawSignalSkipSegments || []);
+    this._propagateSkippedOverlaps();
+    this.renderSponsorMarkers();
+  }
+
+  _propagateSkippedOverlaps() {
+    const skipped = this.skippedSponsorIds;
+    if (!skipped || skipped.size === 0) return;
+    const all = [...(this.sponsorSegments || []), ...(this.signalSkipSegments || [])];
+    const skippedRanges = all.filter(seg => skipped.has(seg.id));
+    if (skippedRanges.length === 0) return;
+    for (const seg of all) {
+      if (skipped.has(seg.id)) continue;
+      if (skippedRanges.some(r => r.start < seg.end && r.end > seg.start)) {
+        skipped.add(seg.id);
+      }
+    }
   }
 
   filterSignalSkipSegments(segments) {
@@ -1866,7 +1963,7 @@ class VideoPlayer {
     for (const raw of segments) {
       if (!raw) continue;
       const categoryId = Number(raw.category_id);
-      if (!SIGNAL_SKIP_AUTO_SKIP_CATEGORIES.has(categoryId)) continue;
+      if (!this.isSkipCategoryEnabled(categoryId)) continue;
       const start = Number(raw.start);
       const end = Number(raw.end);
       if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || end <= start) continue;
@@ -2012,7 +2109,9 @@ class VideoPlayer {
     this.isPlaying = false;
     this.currentVideo = null;
     this.sponsorSegments = [];
+    this._rawSponsorSegments = [];
     this.signalSkipSegments = [];
+    this._rawSignalSkipSegments = [];
     this._signalSkipFetchToken++;
     this.skippedSponsorIds = new Set();
     this.renderSponsorMarkers();

@@ -458,8 +458,7 @@ class VKVideoApp {
     document.getElementById('btn-play-pause').addEventListener('click', () => this.player.togglePlay());
     document.getElementById('btn-rewind').addEventListener('click', () => this.player.seekBy(-10));
     document.getElementById('btn-forward').addEventListener('click', () => this.player.seekBy(10));
-    document.getElementById('btn-quality').addEventListener('click', () => this.openQualityModal());
-    document.getElementById('btn-speed').addEventListener('click', () => this.openSpeedModal());
+    document.getElementById('btn-player-settings').addEventListener('click', () => this.openPlayerSettingsModal());
     document.getElementById('btn-close-player').addEventListener('click', () => this.player.close());
 
     // Progress bar click / seek
@@ -2815,114 +2814,147 @@ class VKVideoApp {
   }
 
   /**
-   * Quality Selection Modal
+   * Player Settings Mini-Menu (gear popup, bottom-right):
+   * quality, playback speed and ad-insertion types to skip (saved for all videos).
    */
-  openQualityModal() {
-    const modal = document.getElementById('quality-modal');
-    const list = document.getElementById('quality-options-list');
+  openPlayerSettingsModal() {
+    const modal = document.getElementById('player-settings-modal');
+    if (!modal) return;
     this._saveModalReturnFocus();
-    list.innerHTML = '';
+    this._renderPlayerSettings();
+    modal.style.display = 'flex';
+    if (this.player && typeof this.player.wakeOSD === 'function') this.player.wakeOSD(60000);
+    const activeOption = modal.querySelector('.ps-chip.active') || modal.querySelector('.ps-chip');
+    if (activeOption && this.nav) this.nav.setFocus(activeOption);
+  }
 
-    const levels = this.player.availableLevels;
-    if (!levels || levels.length === 0) {
-      list.innerHTML = '<div style="color:#8b949e;padding:10px;">Для этого потока качество фиксировано</div>';
+  _createSettingChip(label, { active = false, toggle = false, onClick } = {}) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = `ps-chip focusable${toggle ? ' ps-toggle-chip' : ''}${active ? ' active' : ''}`;
+    const labelEl = document.createElement('span');
+    labelEl.className = 'ps-chip-label';
+    labelEl.textContent = label;
+    btn.appendChild(labelEl);
+    if (toggle) {
+      const stateEl = document.createElement('span');
+      stateEl.className = 'ps-chip-state';
+      stateEl.textContent = active ? 'ВКЛ' : 'ВЫКЛ';
+      btn.appendChild(stateEl);
+      if (typeof btn.setAttribute === 'function') btn.setAttribute('aria-pressed', active ? 'true' : 'false');
     } else {
-      // Deduplicate by unique height to guarantee clean 2-column TV display
+      const checkEl = document.createElement('span');
+      checkEl.className = 'ps-chip-check';
+      checkEl.textContent = '✓';
+      btn.appendChild(checkEl);
+    }
+    if (onClick) btn.addEventListener('click', onClick);
+    return btn;
+  }
+
+  _setActiveChip(container, activeBtn) {
+    if (!container) return;
+    const chips = container.querySelectorAll('.ps-chip');
+    chips.forEach(chip => {
+      if (typeof chip.classList !== 'undefined') chip.classList.toggle('active', chip === activeBtn);
+    });
+  }
+
+  _formatQualityChipLabel(height) {
+    const h = Number(height) || 0;
+    if (h >= 2160) return '4K';
+    if (h === 1440) return '2K';
+    return `${h}p`;
+  }
+
+  _renderPlayerSettings() {
+    const player = this.player;
+    if (!player) return;
+    const isLive = Boolean(player.currentVideo && player.currentVideo.isLive);
+
+    // --- Quality chips ---
+    const qualityList = document.getElementById('ps-quality-chips');
+    if (qualityList) {
+      qualityList.innerHTML = '';
+      const levels = Array.isArray(player.availableLevels) ? player.availableLevels : [];
       const heightMap = new Map();
       levels.forEach((lvl, idx) => {
-        const h = lvl.height || 0;
+        const h = (lvl && lvl.height) || 0;
         if (h > 0) {
           if (!heightMap.has(h) || (lvl.bitrate && lvl.bitrate > (heightMap.get(h).lvl.bitrate || 0))) {
             heightMap.set(h, { lvl, originalIndex: idx });
           }
         }
       });
-
       const sortedLevels = Array.from(heightMap.values())
-        .sort((a, b) => (b.lvl.height || 0) - (a.lvl.height || 0));
+        .sort((a, b) => ((b.lvl && b.lvl.height) || 0) - ((a.lvl && a.lvl.height) || 0));
+      const currentActiveLvl = player.currentLevelIndex !== -1 ? levels[player.currentLevelIndex] : null;
+      const streams = (player.currentVideo && player.currentVideo.streams) || {};
+      const hasAdaptive = Boolean(player.shakaPlayer || player.hls || streams.hls || streams.dash_webm || streams.dash_webm_av1);
 
-      const currentActiveLvl = this.player.availableLevels[this.player.currentLevelIndex];
-
-      sortedLevels.forEach(({ lvl, originalIndex }) => {
-        const btn = document.createElement('button');
-        const is4k = lvl.height >= 2160;
-        const is2k = lvl.height === 1440;
-        const is1080 = lvl.height === 1080;
-        
-        let label = `${lvl.height}p`;
-        let tag = '';
-        if (is4k) {
-          const isShaka = this.player.shakaPlayer !== null;
-          const codecStr = typeof lvl.codec === 'string' ? lvl.codec.toLowerCase() : '';
-          if (isShaka) {
-            const codecLabel = (codecStr.includes('vp09') || codecStr.includes('vp9')) ? 'VP9' : 'AV1';
-            label = `4K (2160p) · ${codecLabel}`;
-            tag = `<span class="badge-4k" style="background:rgba(22,163,74,0.22);border-color:rgba(74,222,128,0.45);color:#4ade80;">${codecLabel}</span>`;
-          } else {
-            label = '4K (2160p)';
-            tag = '<span class="badge-4k" style="background:rgba(245,176,65,0.16);border-color:rgba(245,176,65,0.45);color:#f5c469;">UHD</span>';
-          }
-        } else if (is2k) {
-          label = '2K (1440p)';
-          tag = '<span class="badge-4k" style="background:rgba(255,255,255,0.08);border-color:rgba(255,255,255,0.2);color:#c9d1d9;">QHD</span>';
-        } else if (is1080) {
-          label = '1080p';
-          tag = '<span class="badge-4k" style="background:rgba(255,255,255,0.08);border-color:rgba(255,255,255,0.2);color:#c9d1d9;">FHD</span>';
-        }
-
-        const isActive = this.player.currentLevelIndex !== -1 && currentActiveLvl && currentActiveLvl.height === lvl.height;
-        btn.className = `option-btn focusable ${isActive ? 'active' : ''}`;
-        btn.innerHTML = `<span style="display:flex;align-items:center;gap:12px;">${label} ${isActive ? '✓' : ''}</span> ${tag}`;
-        btn.addEventListener('click', () => {
-          this.player.setQuality(originalIndex);
-          this.closeAllModals();
+      const addQualityChip = (label, isActive, onClick) => {
+        const chip = this._createSettingChip(label, { active: isActive });
+        chip.addEventListener('click', () => {
+          onClick();
+          this._setActiveChip(qualityList, chip);
         });
-        list.appendChild(btn);
+        qualityList.appendChild(chip);
+      };
+
+      if (hasAdaptive) {
+        addQualityChip('Авто', player.currentLevelIndex === -1, () => player.setQuality(-1));
+      }
+      sortedLevels.forEach(({ lvl, originalIndex }) => {
+        const height = (lvl && lvl.height) || 0;
+        const isActive = player.currentLevelIndex !== -1 && currentActiveLvl && currentActiveLvl.height === height;
+        addQualityChip(this._formatQualityChipLabel(height), isActive, () => player.setQuality(originalIndex));
       });
 
-      // Auto level at bottom (spans 2 columns) when an adaptive HLS/Shaka stream is available
-      if (this.player.shakaPlayer || this.player.hls || (this.player.currentVideo && this.player.currentVideo.streams && this.player.currentVideo.streams.hls)) {
-        const autoBtn = document.createElement('button');
-        const isAutoActive = this.player.currentLevelIndex === -1;
-        autoBtn.className = `option-btn auto-quality-btn focusable ${isAutoActive ? 'active' : ''}`;
-        autoBtn.innerHTML = `<span>Автоматический выбор (Адаптивный) ${isAutoActive ? '✓' : ''}</span>`;
-        autoBtn.addEventListener('click', () => {
-          this.player.setQuality(-1);
-          this.closeAllModals();
-        });
-        list.appendChild(autoBtn);
+      if (!qualityList.children || qualityList.children.length === 0) {
+        const note = document.createElement('div');
+        note.className = 'ps-empty-note';
+        note.textContent = 'Для этого потока качество фиксировано';
+        qualityList.appendChild(note);
       }
     }
 
-    modal.style.display = 'flex';
-    const activeOption = list.querySelector('.option-btn.active') || list.querySelector('.option-btn');
-    if (activeOption) this.nav.setFocus(activeOption);
-  }
-
-  /**
-   * Playback Speed Modal
-   */
-  openSpeedModal() {
-    const modal = document.getElementById('speed-modal');
-    const list = document.getElementById('speed-options-list');
-    this._saveModalReturnFocus();
-    list.innerHTML = '';
-
-    const speeds = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0];
-    speeds.forEach(sp => {
-      const btn = document.createElement('button');
-      btn.className = `option-btn focusable ${this.player.video.playbackRate === sp ? 'active' : ''}`;
-      btn.textContent = `${sp}x ${sp === 1.0 ? '(Стандартная)' : ''}`;
-      btn.addEventListener('click', () => {
-        this.player.setSpeed(sp);
-        this.closeAllModals();
+    // --- Speed chips (progressive playback only) ---
+    const speedSection = document.getElementById('ps-speed-section');
+    if (speedSection) speedSection.style.display = isLive ? 'none' : '';
+    const speedList = document.getElementById('ps-speed-chips');
+    if (speedList) {
+      speedList.innerHTML = '';
+      const speeds = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0];
+      const currentRate = Number(player.video && player.video.playbackRate) || 1.0;
+      speeds.forEach(sp => {
+        const isActive = Math.abs(currentRate - sp) < 0.01;
+        const chip = this._createSettingChip(`${sp}x`, { active: isActive });
+        chip.addEventListener('click', () => {
+          player.setSpeed(sp);
+          this._setActiveChip(speedList, chip);
+        });
+        speedList.appendChild(chip);
       });
-      list.appendChild(btn);
-    });
+    }
 
-    modal.style.display = 'flex';
-    const currentSpeedBtn = list.querySelector('.option-btn.active') || list.querySelector('.option-btn');
-    if (currentSpeedBtn) this.nav.setFocus(currentSpeedBtn);
+    // --- Ad insertion types to skip (persisted for all videos) ---
+    const skipList = document.getElementById('ps-skip-chips');
+    if (skipList) {
+      skipList.innerHTML = '';
+      const options = typeof player.getSkipSettingOptions === 'function' ? player.getSkipSettingOptions() : [];
+      options.forEach(opt => {
+        const enabled = typeof player.isSkipCategoryEnabled === 'function' && player.isSkipCategoryEnabled(opt.id);
+        const chip = this._createSettingChip(opt.label, { active: enabled, toggle: true });
+        chip.addEventListener('click', () => {
+          const nowEnabled = player.toggleSkipCategory(opt.id);
+          chip.classList.toggle('active', nowEnabled);
+          if (typeof chip.setAttribute === 'function') chip.setAttribute('aria-pressed', nowEnabled ? 'true' : 'false');
+          const stateEl = typeof chip.querySelector === 'function' ? chip.querySelector('.ps-chip-state') : null;
+          if (stateEl) stateEl.textContent = nowEnabled ? 'ВКЛ' : 'ВЫКЛ';
+        });
+        skipList.appendChild(chip);
+      });
+    }
   }
 
   isModalOpen() {

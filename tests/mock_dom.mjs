@@ -25,11 +25,9 @@ export class MockElement {
   constructor(tagName = 'div', id = '', className = '') {
     this.tagName = tagName.toUpperCase();
     this.id = id;
-    this.className = className;
     this.classList = new MockClassList();
-    if (className) {
-      className.split(/\s+/).filter(Boolean).forEach(c => this.classList.add(c));
-    }
+    this._className = '';
+    if (className) this.className = className;
     this.style = {};
     this.children = [];
     this.parentElement = null;
@@ -39,12 +37,35 @@ export class MockElement {
     this._rect = { top: 0, left: 0, right: 100, bottom: 100, width: 100, height: 100 };
     this.offsetParent = {};
     this.textContent = '';
-    this.innerHTML = '';
+    this._innerHTML = '';
     this.disabled = false;
+  }
+
+  // Keep className and classList in sync like a real DOM element.
+  get className() { return this._className || ''; }
+  set className(value) {
+    this._className = String(value || '');
+    this.classList = new MockClassList();
+    this._className.split(/\s+/).filter(Boolean).forEach(c => this.classList.add(c));
+  }
+
+  get innerHTML() { return this._innerHTML || ''; }
+  set innerHTML(value) {
+    this._innerHTML = String(value);
+    // Match real DOM behavior: assigning innerHTML replaces all child nodes.
+    this.children = [];
   }
 
   removeAttribute(name) {
     delete this.attributes[name];
+  }
+
+  setAttribute(name, value) {
+    this.attributes[name] = String(value);
+  }
+
+  getAttribute(name) {
+    return Object.prototype.hasOwnProperty.call(this.attributes, name) ? this.attributes[name] : null;
   }
 
   load() {}
@@ -70,6 +91,13 @@ export class MockElement {
     child.parentElement = this;
     this.children.push(child);
     return child;
+  }
+
+  remove() {
+    if (this.parentElement) {
+      this.parentElement.children = this.parentElement.children.filter(c => c !== this);
+      this.parentElement = null;
+    }
   }
 
   addEventListener(event, handler) {
